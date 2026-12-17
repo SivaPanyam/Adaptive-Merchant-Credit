@@ -90,6 +90,7 @@ export function MerchantPwaWorkspace({
   const [kfsScrolledEnd, setKfsScrolledEnd] = useState(false);
   const [autoDeductChecked, setAutoDeductChecked] = useState(false);
   const kfsScrollRef = useRef<HTMLDivElement>(null);
+  const kfsOpenedAtRef = useRef<number>(Date.now());
 
   // Screen 7: Repayment Timeline tap detail
   const [selectedRun, setSelectedRun] = useState<RepaymentRun | null>(null);
@@ -157,6 +158,12 @@ export function MerchantPwaWorkspace({
     }
   }, [screen, drawAmountPaise, language, selectedMerchantId]);
 
+  useEffect(() => {
+    if (screen === 'kfs') {
+      kfsOpenedAtRef.current = Date.now();
+    }
+  }, [screen, preview?.kfs_id]);
+
   const handleSpeak = (text: string) => {
     if (isSpeaking) {
       stopSpeaking();
@@ -169,10 +176,16 @@ export function MerchantPwaWorkspace({
 
   const handleKfsScroll = async () => {
     const el = kfsScrollRef.current;
-    if (!el || kfsScrolledEnd || !preview?.kfs_id) return;
+    if (!el || kfsScrolledEnd || !preview?.kfs_id || !preview?.kfs?.body_hash) return;
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 16) {
+      const elapsed = Date.now() - kfsOpenedAtRef.current;
+      const waitMs = Math.max(0, 1500 - elapsed);
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      const finalDwell = Math.max(1500, Date.now() - kfsOpenedAtRef.current);
       setKfsScrolledEnd(true);
-      await api.acknowledgeKfsScroll(preview.kfs_id, preview.kfs?.body_hash).catch(() => {});
+      await api.acknowledgeKfsScroll(preview.kfs_id, preview.kfs.body_hash, finalDwell).catch(() => {});
     }
   };
 
@@ -350,13 +363,12 @@ export function MerchantPwaWorkspace({
       const dt = new Date(`${latestSettlementDate}T00:00:00Z`);
       dt.setUTCDate(dt.getUTCDate() + 4);
       const end = dt.toISOString().slice(0, 10);
-      await api.declareClosedDays(selectedMerchantId, {
+      const closedRes = await api.declareClosedDays(selectedMerchantId, {
         start_date: latestSettlementDate,
         end_date: end,
         reason: closureReason,
       });
-      const scanRes = await api.scanStress(selectedMerchantId);
-      if (scanRes.agent_run) setLastAgentRun(scanRes.agent_run);
+      if (closedRes.agent_run) setLastAgentRun(closedRes.agent_run);
       setBannerMsg({
         kind: 'ok',
         text: 'Planned closure recorded (closed_days). Stress scanner suppressed alerts during closure.',
@@ -887,7 +899,7 @@ export function MerchantPwaWorkspace({
                       </div>
                       {explainData.pd_conformal_interval && (
                         <div className="flex justify-between">
-                          <span className="text-slate-600">Default Risk (80% Conformal CI)</span>
+                          <span className="text-slate-600">Default Risk (Venn-Abers CI)</span>
                           <span className="font-mono font-semibold tabular-nums">
                             {(explainData.pd * 100).toFixed(1)}% ({(explainData.pd_conformal_interval[0] * 100).toFixed(1)}–{(explainData.pd_conformal_interval[1] * 100).toFixed(1)}%)
                           </span>
@@ -906,6 +918,13 @@ export function MerchantPwaWorkspace({
                         </span>
                       </div>
                     </div>
+
+                    {explainData.improvement_tip && (
+                      <div className="p-4 rounded-xl border border-amber-200 bg-amber-50 text-sm text-amber-950 leading-snug">
+                        <div className="font-semibold mb-1">Actionable Path to Eligibility</div>
+                        <div>{explainData.improvement_tip}</div>
+                      </div>
+                    )}
 
                     {/* Reason Codes + What Could Improve This */}
                     <div className="space-y-3">

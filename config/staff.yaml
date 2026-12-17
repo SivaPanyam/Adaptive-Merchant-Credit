@@ -1,0 +1,31 @@
+staff:
+  - actor_id: lender_officer_01
+    name: "Ananya Rao (Underwriter)"
+    role: lender_officer
+    password_hash: "scrypt$salt_off_01$2f703b4fb941dc0f1587cb3de3d0076e66e07f5ba93efd815b464e17d3fcb477"
+    mock_sso_id: "sso_lender_officer_01"
+  - actor_id: lender_officer_02
+    name: "Vikram Kulkarni (Maker)"
+    role: lender_officer
+    password_hash: "scrypt$salt_off_02$6ec52a9dea166f96873dceca25b11c87688ff97346682657ec6698c40a0ab630"
+    mock_sso_id: "sso_lender_officer_02"
+  - actor_id: lender_checker_01
+    name: "Meenakshi Iyer (Checker)"
+    role: lender_checker
+    password_hash: "scrypt$salt_chk_01$eb32e92fd1f4193908ddd7f54f29e1d7e503db2e2464fa05abab30d951f3825b"
+    mock_sso_id: "sso_lender_checker_01"
+  - actor_id: ops_analyst_01
+    name: "Karthik Menon (Ops & Fraud)"
+    role: ops_analyst
+    password_hash: "scrypt$salt_ops_01$68ee0f24ba2249c9e1839420fbab3aa54f4a3c0e9ac21dc4c306560f8bccb084"
+    mock_sso_id: "sso_ops_analyst_01"
+  - actor_id: compliance_reader_01
+    name: "Deepa Sen (Compliance Audit)"
+    role: compliance_reader
+    password_hash: "scrypt$salt_cmp_01$5af0075451e9eeaae8ada60e6ae886ad7a6dc46044d4f5eaadd828eaf8216574"
+    mock_sso_id: "sso_compliance_reader_01"
+  - actor_id: admin_01
+    name: "System Admin"
+    role: admin
+    password_hash: "scrypt$salt_adm_01$b020a1b144aa160a3c3830d1f06dccddbeb65de633e0665bc937a74ca0d3584c"
+    mock_sso_id: "sso_admin_01"

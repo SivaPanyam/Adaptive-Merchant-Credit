@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "data_hash": "eefb252abdeead1d",
+  "moral_hazard_factor": 0.04,
+  "n_per_regime": 48,
+  "regimes": [
+    {
+      "regime": "temporary_shock",
+      "action": "none",
+      "n": 48,
+      "mean_recovery_pct": 102.1,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 0,
+      "ci_low_bps": 0,
+      "ci_high_bps": 0
+    },
+    {
+      "regime": "temporary_shock",
+      "action": "holiday",
+      "n": 48,
+      "mean_recovery_pct": 102.2,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 17,
+      "ci_low_bps": 16,
+      "ci_high_bps": 17
+    },
+    {
+      "regime": "temporary_shock",
+      "action": "restructure",
+      "n": 48,
+      "mean_recovery_pct": 102.1,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 2,
+      "ci_low_bps": 2,
+      "ci_high_bps": 3
+    },
+    {
+      "regime": "structural_decline",
+      "action": "none",
+      "n": 48,
+      "mean_recovery_pct": 53.5,
+      "mean_survival_pct": 0,
+      "mean_uplift_bps": 0,
+      "ci_low_bps": 0,
+      "ci_high_bps": 0
+    },
+    {
+      "regime": "structural_decline",
+      "action": "holiday",
+      "n": 48,
+      "mean_recovery_pct": 47.1,
+      "mean_survival_pct": 0,
+      "mean_uplift_bps": -644,
+      "ci_low_bps": -665,
+      "ci_high_bps": -617
+    },
+    {
+      "regime": "structural_decline",
+      "action": "restructure",
+      "n": 48,
+      "mean_recovery_pct": 53.5,
+      "mean_survival_pct": 0,
+      "mean_uplift_bps": 1,
+      "ci_low_bps": -1,
+      "ci_high_bps": 3
+    },
+    {
+      "regime": "normal",
+      "action": "none",
+      "n": 48,
+      "mean_recovery_pct": 101.9,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 0,
+      "ci_low_bps": 0,
+      "ci_high_bps": 0
+    },
+    {
+      "regime": "normal",
+      "action": "holiday",
+      "n": 48,
+      "mean_recovery_pct": 102.2,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 32,
+      "ci_low_bps": 31,
+      "ci_high_bps": 32
+    },
+    {
+      "regime": "normal",
+      "action": "restructure",
+      "n": 48,
+      "mean_recovery_pct": 101.9,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 0,
+      "ci_low_bps": 0,
+      "ci_high_bps": 0
+    },
+    {
+      "regime": "planned_closure",
+      "action": "none",
+      "n": 48,
+      "mean_recovery_pct": 102,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 0,
+      "ci_low_bps": 0,
+      "ci_high_bps": 0
+    },
+    {
+      "regime": "planned_closure",
+      "action": "holiday",
+      "n": 48,
+      "mean_recovery_pct": 102.1,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 10,
+      "ci_low_bps": 10,
+      "ci_high_bps": 10
+    },
+    {
+      "regime": "planned_closure",
+      "action": "restructure",
+      "n": 48,
+      "mean_recovery_pct": 102,
+      "mean_survival_pct": 100,
+      "mean_uplift_bps": 0,
+      "ci_low_bps": 0,
+      "ci_high_bps": 0
+    }
+  ],
+  "generated_at": "2026-12-17T07:25:42.508Z"
+}

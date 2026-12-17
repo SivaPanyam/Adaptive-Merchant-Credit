@@ -38,6 +38,7 @@ export interface PolicyConfig {
   lender_name: string;
   grievance_officer: string;
   cooling_off_hours: number;
+  cooling_off_proportionate_interest?: boolean;
   bands: Record<RiskBand, PolicyBandConfig>;
   limits: {
     tier1_cap: number; // paise
@@ -84,6 +85,18 @@ export interface PolicyConfig {
   fairness: {
     max_gap_points: number;
   };
+  over_indebtedness?: {
+    max_draws_per_7d: number;
+    max_repayment_to_income_ratio: number;
+  };
+  leakage?: {
+    blend_expected_weight: number;
+    blend_aa_weight: number;
+    retained_threshold_pct: number;
+    moderate_threshold: number;
+    high_threshold: number;
+    stepdown_bps: number;
+  };
   dlg_cap_percent: number;
 }
 
@@ -111,6 +124,7 @@ export interface Merchant {
   status: 'active' | 'review' | 'frozen';
   completed_draw_cycles: number;
   own_bank_account_masked: string;
+  phone_masked?: string;
   featured_scenario?: string;
 }
 
@@ -220,6 +234,7 @@ export interface DecisionRecord {
   tier_cap: number;
   limit: number; // paise
   reason_codes: ReasonCodeKey[];
+  improvement_tip?: string;
   shap_json: ShapContribution[];
   fraud_score: number;
   policy_version: number;
@@ -248,6 +263,7 @@ export interface CreditLine {
   restructured_once: boolean;
   opened_at: string;
   updated_at: string;
+  policy_version?: number;
 }
 
 export interface HolidayEventRecord {
@@ -270,6 +286,7 @@ export interface DrawRecord {
   outstanding_principal: number; // paise tracked per draw
   accrued_interest: number; // paise tracked per draw
   kfs_id: string;
+  kfs_body_hash?: string;
   consent_id: string;
   apr: number;
   drawn_at: string;
@@ -363,6 +380,9 @@ export interface InterventionEstimate {
   expected_lender_recovery_pct: number;
   expected_merchant_survival_pct: number;
   expected_net_benefit_inr: number;
+  ci_low_inr?: number;
+  ci_high_inr?: number;
+  n_paired_paths?: number;
   rationale: string;
 }
 
@@ -386,6 +406,7 @@ export interface CaseRecord {
   merchant_id: string;
   kind: 'holiday' | 'restructure' | 'fraud_review' | 'complaint' | 'manual_limit_review' | 'fairness_appeal';
   proposed_by: 'agent' | 'system' | 'human';
+  created_by_actor_id?: string;
   payload_json: Record<string, unknown>;
   rationale: string;
   confidence?: number;
@@ -481,6 +502,8 @@ export interface KFSDocument {
   body: string;
   body_hash: string;
   scrolled_to_end: boolean;
+  scroll_duration_ms?: number;
+  scrolled_at?: string;
   expires_at: string;
   version: string;
   created_at: string;
@@ -490,11 +513,12 @@ export interface PolicyVersionRecord {
   id: string;
   version: number;
   yaml: string;
-  status: 'active' | 'pending_approval' | 'superseded' | 'rejected';
+  status: 'active' | 'pending_approval' | 'scheduled' | 'superseded' | 'rejected';
   created_by: string;
   approved_by: string | null;
   change_summary: string;
   active_from: string | null;
+  rollback_from_version?: number | null;
   created_at: string;
 }
 
@@ -541,12 +565,24 @@ export interface AgentRunResult {
   case_created?: CaseRecord;
 }
 
+export type SimulatorScenario =
+  | 'mixed_shock'
+  | 'idiosyncratic_shock'
+  | 'monsoon_correlated'
+  | 'structural_decline'
+  | 'upi_outage'
+  | 'strategic_leakage';
+
 export interface SimulatorParams {
   shock_depth_pct: number; // 40 to 80
   shock_length_days: number; // 3 to 14
   merchant_count: number;
   geo_correlation?: number; // 0 to 1
   seed: number;
+  scenario?: SimulatorScenario;
+  buffer_days?: number;
+  operating_cost_ratio?: number;
+  short_pay_fraction?: number;
 }
 
 export interface SimulatorResult {
@@ -576,6 +612,16 @@ export interface SimulatorResult {
     p95_correlated_loss_pct: number;
     avg_stress_lead_time_days: number;
     stress_precision_pct: number;
+    fixed_wc_days_avg?: number;
+    adaptive_agent_wc_days_avg?: number;
+    confidence_intervals_95?: {
+      fixed_npv_inr: [number, number];
+      adaptive_npv_inr: [number, number];
+      adaptive_agent_npv_inr: [number, number];
+      fixed_loss_pct: [number, number];
+      adaptive_agent_loss_pct: [number, number];
+      adaptive_agent_cure_pct: [number, number];
+    };
   };
   survival_curve: Array<{
     day: number;
@@ -602,3 +648,4 @@ export interface SimulatorResult {
     alerts: number;
   }>;
 }
+

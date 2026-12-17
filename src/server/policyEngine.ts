@@ -251,6 +251,7 @@ export function applyPolicyLineTransition(params: {
   hasRestructureConsent: boolean;
   lenderCaseApproved: boolean;
   requestedHolidayDays?: number;
+  confidence?: number;
   policy: PolicyConfig;
 }): { allowed: boolean; reason: string } {
   const {
@@ -262,6 +263,7 @@ export function applyPolicyLineTransition(params: {
     hasRestructureConsent,
     lenderCaseApproved,
     requestedHolidayDays = 5,
+    confidence = 0.8,
     policy,
   } = params;
 
@@ -285,7 +287,7 @@ export function applyPolicyLineTransition(params: {
       requestedDays: requestedHolidayDays,
       holidaysUsed90d,
       fraudScore,
-      confidence: 0.8,
+      confidence,
       outstandingPaise: line.outstanding_principal + line.accrued_interest,
       hasActiveStressEvent,
       policy,

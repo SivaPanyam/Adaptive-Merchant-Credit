@@ -49,7 +49,12 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
   const [yamlDraft, setYamlDraft] = useState('');
   const [changeSummary, setChangeSummary] = useState('Increase auto-approve holiday cap from 5 to 6 days');
   const [makerActor, setMakerActor] = useState('lender_officer_01');
-  const [checkerActor, setCheckerActor] = useState('lender_checker_02');
+  const [checkerActor, setCheckerActor] = useState('lender_checker_01');
+  const [policyDiff, setPolicyDiff] = useState<{
+    from_version: number;
+    to_version: number;
+    changed_fields: Array<{ path: string; from: string | null; to: string | null }>;
+  } | null>(null);
 
   const loadAll = async () => {
     const [sumRes, mRes, cRes, pRes] = await Promise.all([
@@ -114,6 +119,32 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
       setFeedback({
         kind: 'ok',
         text: `Policy v${version} approved by ${checkerActor} and is now active across the underwriting engine.`,
+      });
+      await loadAll();
+      onDataMutated();
+    } catch (e: any) {
+      setFeedback({ kind: 'err', text: e.message });
+    }
+  };
+
+  const handleViewPolicyDiff = async (fromVer: number, toVer: number) => {
+    setFeedback(null);
+    try {
+      const diffRes = await api.getPolicyDiff(fromVer, toVer);
+      setPolicyDiff(diffRes);
+    } catch (e: any) {
+      setFeedback({ kind: 'err', text: e.message });
+    }
+  };
+
+  const handleRollbackPolicy = async (targetVer: number) => {
+    setFeedback(null);
+    try {
+      await api.switchSession('lender_officer', makerActor);
+      const res = await api.rollbackPolicy(targetVer, `Maker-initiated rollback to v${targetVer}`);
+      setFeedback({
+        kind: 'ok',
+        text: `Rollback proposal v${res.proposal.version} (from v${targetVer}) created by ${makerActor}. Awaiting checker approval.`,
       });
       await loadAll();
       onDataMutated();
@@ -651,27 +682,65 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
             <div className="divide-y divide-slate-100">
               {(policyData?.versions ?? []).map((v: any) => (
                 <div key={v.id} className="py-3.5 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-sm font-bold text-slate-900">
                       Version {v.version} · {v.status}
                     </span>
-                    {v.status === 'pending_approval' && (
-                      <button
-                        onClick={() => handleApprovePolicy(v.version)}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1"
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        Approve as Checker
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      {policyData?.active_policy?.version && v.version !== policyData.active_policy.version && (
+                        <button
+                          onClick={() => handleViewPolicyDiff(policyData.active_policy.version, v.version)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                        >
+                          Diff vs Active
+                        </button>
+                      )}
+                      {v.status === 'superseded' && (
+                        <button
+                          onClick={() => handleRollbackPolicy(v.version)}
+                          className="px-2.5 py-1.5 rounded-lg border border-amber-300 hover:bg-amber-50 text-amber-800 text-xs font-semibold"
+                        >
+                          Propose Rollback
+                        </button>
+                      )}
+                      {v.status === 'pending_approval' && (
+                        <button
+                          onClick={() => handleApprovePolicy(v.version)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Approve as Checker
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-slate-600">{v.change_summary}</p>
                   <div className="text-[11px] font-mono text-slate-500">
                     Maker: {v.created_by} · Checker: {v.approved_by ?? 'Pending'}
+                    {v.active_from ? ` · Active from: ${v.active_from.slice(0, 16)}` : ''}
                   </div>
                 </div>
               ))}
             </div>
+
+            {policyDiff && (
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                <div className="font-semibold text-slate-900">
+                  Policy Diff: v{policyDiff.from_version} → v{policyDiff.to_version} ({policyDiff.changed_fields.length} changed)
+                </div>
+                {policyDiff.changed_fields.length === 0 ? (
+                  <div className="text-slate-500">No parameter differences detected.</div>
+                ) : (
+                  <div className="space-y-1 font-mono text-[11px] max-h-40 overflow-y-auto">
+                    {policyDiff.changed_fields.map((f) => (
+                      <div key={f.path} className="text-slate-700">
+                        <span className="font-semibold">{f.path}</span>: {f.from ?? 'null'} → {f.to ?? 'null'}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

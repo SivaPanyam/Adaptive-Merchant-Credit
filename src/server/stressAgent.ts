@@ -1,4 +1,5 @@
 import { type Content, type FunctionDeclaration, Type } from '@google/genai';
+import { z } from 'zod';
 import { renderMessageTemplate } from '../shared/i18n.ts';
 import type {
   AgentRunResult,
@@ -12,10 +13,78 @@ import type {
 import { getGeminiClient, MockMessengerAdapter, redactSensitiveNumbers } from './adapters.ts';
 import { type Clock, systemClock } from './clock.ts';
 import { estimateInterventionBenefits } from './interventionEngine.ts';
-import { evaluateHolidayPolicyGate } from './policyEngine.ts';
+import { logger } from './logger.ts';
+import { applyPolicyLineTransition, evaluateHolidayPolicyGate } from './policyEngine.ts';
 import { isoDateOffset, newId, newTraceId, store } from './store.ts';
 
 const messenger = new MockMessengerAdapter();
+
+const PROHIBITED_LLM_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
+
+const ALLOWED_LLM_MODELS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+]);
+
+export interface GeminiLikeClient {
+  models: {
+    generateContent: (params: unknown) => Promise<{
+      candidates?: Array<{ content?: Content }>;
+      functionCalls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+      text?: string;
+    }>;
+  };
+}
+
+export function resolveConfiguredLlmModel(envModel = process.env.LLM_MODEL): {
+  model: string;
+  valid: boolean;
+  reason?: string;
+} {
+  const candidate = (envModel ?? '').trim() || 'gemini-4-hydrogen';
+  if (PROHIBITED_LLM_MODELS.has(candidate)) {
+    return {
+      model: candidate,
+      valid: false,
+      reason: `Prohibited/deprecated LLM_MODEL '${candidate}'. Use 'gemini-4-hydrogen'.`,
+    };
+  }
+  if (ALLOWED_LLM_MODELS.has(candidate) || /^gemini-(2\.5|3(\.\d+)?|4)-[a-z0-9-]+$/i.test(candidate)) {
+    return { model: candidate, valid: true };
+  }
+  return {
+    model: candidate,
+    valid: false,
+    reason: `Invalid LLM_MODEL '${candidate}'. Must match supported Gemini model IDs (default: 'gemini-4-hydrogen').`,
+  };
+}
+
+export function getAgentStartupHealth(envModel = process.env.LLM_MODEL) {
+  const modelCheck = resolveConfiguredLlmModel(envModel);
+  const apiKeyConfigured = Boolean(
+    process.env.GEMINI_API_KEY &&
+      process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY' &&
+      process.env.GEMINI_API_KEY.trim().length >= 10
+  );
+  if (!modelCheck.valid) {
+    logger.error({ model: modelCheck.model, reason: modelCheck.reason }, 'Agent LLM_MODEL configuration invalid');
+  }
+  return {
+    model: modelCheck.model,
+    model_valid: modelCheck.valid,
+    model_error: modelCheck.reason ?? null,
+    api_key_configured: apiKeyConfigured,
+    mode: modelCheck.valid && apiKeyConfigured ? 'gemini-tool-loop' : 'deterministic-policy-workflow',
+  };
+}
 
 export const WHITELISTED_AGENT_TOOLS = new Set([
   'get_merchant_profile',
@@ -171,35 +240,146 @@ export const GEMINI_WHITELISTED_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
+function normalPdf(x: number, mean: number, variance: number): number {
+  const safeVar = Math.max(1e-4, variance);
+  const diff = x - mean;
+  return Math.exp(-(diff * diff) / (2 * safeVar)) / Math.sqrt(2 * Math.PI * safeVar);
+}
+
 /**
- * Section 4.6 Daily Stress Scanner (P1 & P3 upgraded):
- * - Computes weekday baseline strictly over healthy non-stress days (frozen during active stress).
- * - Filters closed_days per individual date across both 7d and 14d windows.
- * - Includes Bayesian Online Changepoint probability & Regime Classification.
- * - Applies hysteresis & deduplication so resolved merchants clear cleanly after 3 healthy days.
+ * Sequential Bayesian Online Changepoint Detection (BOCPD, Adams & MacKay) + Two-Sided CUSUM
+ * over weekday-adjusted log settlement ratios: log(net_t / wd_median(dow_t)).
+ * Only downward regime shifts (posterior run mean < -0.30, i.e., ~26%+ below baseline) contribute
+ * to distress changepoint probability so normal recoveries and weekend peaks never trigger alerts.
  */
-export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(0, store.clock)): StressEvent {
-  const daily = (store.settlements.get(merchantId) ?? [])
-    .filter((s) => s.date <= asOfDate)
-    .sort((a, b) => a.date.localeCompare(b.date));
-  const line = store.lines.get(merchantId);
-  const policy = store.activePolicy;
+export function computeBocpdAndCusum(ratios: number[]): {
+  changepointProb: number;
+  cusumDown: number;
+  cusumUp: number;
+  mapRunLength: number;
+} {
+  if (ratios.length === 0) {
+    return { changepointProb: 0, cusumDown: 0, cusumUp: 0, mapRunLength: 0 };
+  }
+
+  const hazard = 1 / 28;
+  const obsSigma2 = 0.28 * 0.28;
+  const kappa0 = 1.0;
+
+  let runProbs: number[] = [1.0];
+  let runSums: number[] = [0.0];
+  let runCounts: number[] = [0];
+
+  let cusumDown = 0;
+  let cusumUp = 0;
+  let recoveryStreak = 0;
+
+  for (let t = 0; t < ratios.length; t++) {
+    const r = Math.max(0.06, Math.min(2.5, ratios[t]));
+    const y = Math.log(r);
+
+    // Two-sided CUSUM
+    cusumDown = Math.max(0, cusumDown + (-y - 0.22));
+    cusumUp = Math.max(0, cusumUp + (y - 0.14));
+    if (r >= 0.78) {
+      recoveryStreak += 1;
+      if (recoveryStreak >= 2) cusumDown *= 0.35;
+    } else {
+      recoveryStreak = 0;
+    }
+
+    // BOCPD update step
+    const nextProbs = new Array<number>(runProbs.length + 1).fill(0);
+    const nextSums = new Array<number>(runProbs.length + 1).fill(0);
+    const nextCounts = new Array<number>(runProbs.length + 1).fill(0);
+
+    let cpMass = 0;
+    for (let rl = 0; rl < runProbs.length; rl++) {
+      const n = runCounts[rl];
+      const postMean = runSums[rl] / (kappa0 + n);
+      const predVar = obsSigma2 * (1 + 1 / (kappa0 + n));
+      const likelihood = Math.max(1e-12, normalPdf(y, postMean, predVar));
+      const joint = runProbs[rl] * likelihood;
+
+      nextProbs[rl + 1] = joint * (1 - hazard);
+      nextSums[rl + 1] = runSums[rl] + y;
+      nextCounts[rl + 1] = n + 1;
+      cpMass += joint * hazard;
+    }
+    nextProbs[0] = cpMass;
+    nextSums[0] = y;
+    nextCounts[0] = 1;
+
+    const z = nextProbs.reduce((a, b) => a + b, 0) || 1;
+    for (let i = 0; i < nextProbs.length; i++) nextProbs[i] /= z;
+
+    // Keep bounded tail for efficiency
+    runProbs = nextProbs.slice(0, 35);
+    runSums = nextSums.slice(0, 35);
+    runCounts = nextCounts.slice(0, 35);
+  }
+
+  // Distress changepoint mass: run lengths 1..20 whose posterior log-ratio mean is < -0.30
+  let distressMass = 0;
+  let mapRl = 0;
+  let maxP = -1;
+  for (let rl = 0; rl < runProbs.length; rl++) {
+    if (runProbs[rl] > maxP) {
+      maxP = runProbs[rl];
+      mapRl = rl;
+    }
+    const n = runCounts[rl];
+    const postMean = n > 0 ? runSums[rl] / (kappa0 + n) : 0;
+    if (rl >= 1 && rl <= 21 && postMean < -0.30) {
+      distressMass += runProbs[rl];
+    }
+  }
+
+  const cusumSignal = 1 - Math.exp(-Math.max(0, cusumDown - 0.65) * 0.72);
+  const combined = Math.min(0.995, Math.max(0, 0.55 * distressMass + 0.45 * cusumSignal));
+
+  return {
+    changepointProb: Number(combined.toFixed(3)),
+    cusumDown: Number(cusumDown.toFixed(3)),
+    cusumUp: Number(cusumUp.toFixed(3)),
+    mapRunLength: mapRl,
+  };
+}
+
+/**
+ * Pure stress evaluation kernel shared between live daily scanning and synthetic confusion-matrix evaluation.
+ */
+export function evaluateStressSignalsFromSeries(params: {
+  merchantId: string;
+  asOfDate: string;
+  daily: Array<{ date: string; net_settlement: number }>;
+  closedDays: Array<{ merchant_id: string; start_date: string; end_date: string; reason: string }>;
+  priorStressDates: Set<string>;
+  recentDraws7d: number;
+  consecArrears: number;
+  lineUtilization: number;
+  policy: import('../shared/types.ts').PolicyConfig;
+}) {
+  const {
+    merchantId,
+    asOfDate,
+    daily,
+    closedDays,
+    priorStressDates,
+    recentDraws7d,
+    consecArrears,
+    lineUtilization,
+    policy,
+  } = params;
 
   const latest = daily[daily.length - 1];
   const latestDate = latest?.date ?? asOfDate;
 
   const isClosedDate = (d: string) =>
-    store.closedDays.some((c) => c.merchant_id === merchantId && d >= c.start_date && d <= c.end_date);
+    closedDays.some((c) => c.merchant_id === merchantId && d >= c.start_date && d <= c.end_date);
 
-  const activeClosure = store.closedDays.find(
+  const activeClosure = closedDays.find(
     (c) => c.merchant_id === merchantId && latestDate >= c.start_date && latestDate <= c.end_date
-  );
-
-  // Freeze baseline during open stress: exclude dates covered by prior open stress events
-  const priorStressDates = new Set(
-    store.stressEvents
-      .filter((e) => e.merchant_id === merchantId && e.state !== 'resolved' && !e.suppressed_by_closure)
-      .map((e) => e.as_of)
   );
 
   const latestDow = new Date(`${latestDate}T00:00:00Z`).getUTCDay();
@@ -216,7 +396,6 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
   const pool = sameWd.length >= 3 ? sameWd : fallbackAll;
   const baselineWd = pool.length > 0 ? pool[Math.floor(pool.length / 2)] : 400000;
 
-  // Compute day-specific weekday baselines across the 7d and 14d windows, excluding declared closed_days!
   const wdMedians = new Map<number, number>();
   for (let wd = 0; wd < 7; wd++) {
     const vals = baselinePoolAll
@@ -226,19 +405,19 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
     wdMedians.set(wd, vals.length >= 2 ? vals[Math.floor(vals.length / 2)] : baselineWd);
   }
 
+  const last28Open = daily.slice(-28).filter((s) => !isClosedDate(s.date));
   const last7Open = daily.slice(-7).filter((s) => !isClosedDate(s.date));
   const last14Open = daily.slice(-14).filter((s) => !isClosedDate(s.date));
 
-  const ratios7 = last7Open.map((s) => {
+  const toRatio = (s: { date: string; net_settlement: number }) => {
     const wd = new Date(`${s.date}T00:00:00Z`).getUTCDay();
     const base = wdMedians.get(wd) ?? baselineWd;
     return s.net_settlement / Math.max(1, base);
-  });
-  const ratios14 = last14Open.map((s) => {
-    const wd = new Date(`${s.date}T00:00:00Z`).getUTCDay();
-    const base = wdMedians.get(wd) ?? baselineWd;
-    return s.net_settlement / Math.max(1, base);
-  });
+  };
+
+  const ratios28 = last28Open.map(toRatio);
+  const ratios7 = last7Open.map(toRatio);
+  const ratios14 = last14Open.map(toRatio);
 
   const dataCompleteness = Number((daily.slice(-14).length / 14).toFixed(2));
   const daysBelow60 = ratios7.filter((r) => r < 0.6).length;
@@ -249,37 +428,24 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
     ratios7.length > 0 ? ratios7.reduce((a, b) => a + b, 0) / ratios7.length : 1;
   const trendDrop = mean14dRatio < 0.7;
 
-  const recentDraws7d = store.draws.filter(
-    (d) => d.merchant_id === merchantId && d.drawn_at.slice(0, 10) >= isoDateOffset(7, store.clock)
-  ).length;
-  const utilPressure =
-    Boolean(line && line.limit > 0 && line.outstanding_principal / line.limit > 0.8 && recentDraws7d >= 2);
-
-  const recentRepays = store.repaymentRuns
-    .filter((r) => r.merchant_id === merchantId)
-    .sort((a, b) => b.date.localeCompare(a.date))
-    .slice(0, 3);
-  const consecArrears = recentRepays.filter((r) => r.arrears_after > 0).length;
+  const utilPressure = lineUtilization > 0.8 && recentDraws7d >= 2;
   const arrearsFlag = consecArrears >= 3;
 
-  // Bayesian Online Changepoint Posterior Probability & Regime Inference
-  const dropMagnitude = Math.max(0, 1 - mean7dRatio);
+  const { changepointProb: rawCpProb, cusumDown } = computeBocpdAndCusum(ratios28);
+  const changepointProb = activeClosure ? 0 : rawCpProb;
+
   const priorBaselineDrop = ratios14.slice(0, 7);
   const earlierMean =
     priorBaselineDrop.length > 0
       ? priorBaselineDrop.reduce((a, b) => a + b, 0) / priorBaselineDrop.length
       : 1.0;
-  const changepointLogOdds = -1.8 + dropMagnitude * 4.2 + (daysBelow60 / 7) * 2.1 - (mean7dRatio >= 0.75 ? 2.5 : 0);
-  const changepointProb = activeClosure
-    ? 0
-    : Number((1 / (1 + Math.exp(-changepointLogOdds))).toFixed(3));
 
   let regime: StressEvent['regime'] = 'normal';
   if (activeClosure) {
     regime = 'planned_closure';
   } else if (mean14dRatio < 0.68 && earlierMean < 0.72) {
     regime = 'structural_decline';
-  } else if (sustainedDrop || changepointProb >= 0.65) {
+  } else if (sustainedDrop || (changepointProb >= 0.62 && mean7dRatio < 0.78 && cusumDown >= 1.1)) {
     regime = 'temporary_shock';
   }
 
@@ -287,18 +453,83 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
     (sustainedDrop ? policy.stress.weights.sustained : 0) +
     (trendDrop ? policy.stress.weights.trend : 0) +
     (utilPressure ? policy.stress.weights.util : 0) +
-    (arrearsFlag ? policy.stress.weights.arrears : 0);
+    (arrearsFlag ? policy.stress.weights.arrears : 0) +
+    (changepointProb >= 0.7 && cusumDown >= 1.6 && !sustainedDrop ? Math.round(policy.stress.weights.sustained * 0.65) : 0);
 
-  const effectiveScore = activeClosure ? 0 : rawScore;
+  const effectiveScore = activeClosure ? 0 : Math.min(100, rawScore);
   let level: StressEvent['level'] = 'none';
   if (effectiveScore >= policy.stress.critical) level = 'critical';
   else if (effectiveScore >= policy.stress.high) level = 'high';
   else if (effectiveScore >= policy.stress.watch) level = 'watch';
 
-  // Hysteresis: auto-resolve previous open events if last 3 open days recovered >= 75% of baseline
   const last3Recovery = ratios7.slice(-3);
   const recovered = last3Recovery.length >= 3 && last3Recovery.every((r) => r >= 0.75) && level === 'none';
-  if (recovered) {
+
+  return {
+    latestDate,
+    latest,
+    activeClosure,
+    baselineWd,
+    daysBelow60,
+    sustainedDrop,
+    mean14dRatio,
+    trendDrop,
+    utilPressure,
+    arrearsFlag,
+    dataCompleteness,
+    changepointProb,
+    cusumDown,
+    regime,
+    effectiveScore,
+    level,
+    recovered,
+  };
+}
+
+/**
+ * Section 4.6 Daily Stress Scanner (WP5 upgraded):
+ * - Computes weekday baseline strictly over healthy non-stress days (frozen during active stress).
+ * - Filters closed_days per individual date across 7d, 14d, and 28d windows.
+ * - Uses sequential Bayesian Online Changepoint Detection + Two-Sided CUSUM over weekday-adjusted log-ratios.
+ * - Applies hysteresis & deduplication so resolved merchants clear cleanly after 3 healthy days.
+ */
+export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(0, store.clock)): StressEvent {
+  const daily = (store.settlements.get(merchantId) ?? [])
+    .filter((s) => s.date <= asOfDate)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const line = store.lines.get(merchantId);
+  const policy = store.activePolicy;
+
+  const priorStressDates = new Set(
+    store.stressEvents
+      .filter((e) => e.merchant_id === merchantId && e.state !== 'resolved' && !e.suppressed_by_closure)
+      .map((e) => e.as_of)
+  );
+
+  const recentDraws7d = store.draws.filter(
+    (d) => d.merchant_id === merchantId && d.drawn_at.slice(0, 10) >= isoDateOffset(7, store.clock)
+  ).length;
+  const lineUtilization = line && line.limit > 0 ? line.outstanding_principal / line.limit : 0;
+
+  const recentRepays = store.repaymentRuns
+    .filter((r) => r.merchant_id === merchantId)
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, 3);
+  const consecArrears = recentRepays.filter((r) => r.arrears_after > 0).length;
+
+  const res = evaluateStressSignalsFromSeries({
+    merchantId,
+    asOfDate,
+    daily,
+    closedDays: store.closedDays,
+    priorStressDates,
+    recentDraws7d,
+    consecArrears,
+    lineUtilization,
+    policy,
+  });
+
+  if (res.recovered) {
     for (const prev of store.stressEvents) {
       if (prev.merchant_id === merchantId && prev.state !== 'resolved') {
         prev.state = 'resolved';
@@ -306,61 +537,51 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
     }
   }
 
-  // Dedupe: reuse existing open event for the same date if already scanned today
   const existingToday = store.stressEvents.find(
-    (e) => e.merchant_id === merchantId && e.as_of === latestDate
+    (e) => e.merchant_id === merchantId && e.as_of === res.latestDate
   );
+
+  const signalsPayload = {
+    baseline_wd: res.baselineWd,
+    latest_ratio: Number(((res.latest?.net_settlement ?? 0) / Math.max(1, res.baselineWd)).toFixed(2)),
+    sustained_drop: res.sustainedDrop,
+    days_below_60pct: res.daysBelow60,
+    trend_drop: res.trendDrop,
+    mean_14d_ratio: Number(res.mean14dRatio.toFixed(2)),
+    util_pressure: res.utilPressure,
+    arrears_flag: res.arrearsFlag,
+    consecutive_arrears_days: consecArrears,
+    data_completeness: res.dataCompleteness,
+  };
 
   const ev: StressEvent = existingToday ?? {
     id: newId('str'),
     merchant_id: merchantId,
-    as_of: latestDate,
-    stress_score: effectiveScore,
-    level,
-    changepoint_prob: changepointProb,
-    regime,
-    suppressed_by_closure: Boolean(activeClosure),
-    closure_note: activeClosure
-      ? `Suppressed: Merchant declared planned closure (${activeClosure.start_date} to ${activeClosure.end_date}: ${activeClosure.reason}).`
+    as_of: res.latestDate,
+    stress_score: res.effectiveScore,
+    level: res.level,
+    changepoint_prob: res.changepointProb,
+    regime: res.regime,
+    suppressed_by_closure: Boolean(res.activeClosure),
+    closure_note: res.activeClosure
+      ? `Suppressed: Merchant declared planned closure (${res.activeClosure.start_date} to ${res.activeClosure.end_date}: ${res.activeClosure.reason}).`
       : undefined,
-    signals_json: {
-      baseline_wd: baselineWd,
-      latest_ratio: Number(((latest?.net_settlement ?? 0) / Math.max(1, baselineWd)).toFixed(2)),
-      sustained_drop: sustainedDrop,
-      days_below_60pct: daysBelow60,
-      trend_drop: trendDrop,
-      mean_14d_ratio: Number(mean14dRatio.toFixed(2)),
-      util_pressure: utilPressure,
-      arrears_flag: arrearsFlag,
-      consecutive_arrears_days: consecArrears,
-      data_completeness: dataCompleteness,
-    },
-    state: level === 'none' ? 'resolved' : 'open',
+    signals_json: signalsPayload,
+    state: res.level === 'none' ? 'resolved' : 'open',
     created_at: store.clock.now().toISOString(),
   };
 
   if (existingToday) {
-    existingToday.stress_score = effectiveScore;
-    existingToday.level = level;
-    existingToday.changepoint_prob = changepointProb;
-    existingToday.regime = regime;
-    existingToday.suppressed_by_closure = Boolean(activeClosure);
-    existingToday.closure_note = activeClosure
-      ? `Suppressed: Merchant declared planned closure (${activeClosure.start_date} to ${activeClosure.end_date}: ${activeClosure.reason}).`
+    existingToday.stress_score = res.effectiveScore;
+    existingToday.level = res.level;
+    existingToday.changepoint_prob = res.changepointProb;
+    existingToday.regime = res.regime;
+    existingToday.suppressed_by_closure = Boolean(res.activeClosure);
+    existingToday.closure_note = res.activeClosure
+      ? `Suppressed: Merchant declared planned closure (${res.activeClosure.start_date} to ${res.activeClosure.end_date}: ${res.activeClosure.reason}).`
       : undefined;
-    existingToday.signals_json = {
-      baseline_wd: baselineWd,
-      latest_ratio: Number(((latest?.net_settlement ?? 0) / Math.max(1, baselineWd)).toFixed(2)),
-      sustained_drop: sustainedDrop,
-      days_below_60pct: daysBelow60,
-      trend_drop: trendDrop,
-      mean_14d_ratio: Number(mean14dRatio.toFixed(2)),
-      util_pressure: utilPressure,
-      arrears_flag: arrearsFlag,
-      consecutive_arrears_days: consecArrears,
-      data_completeness: dataCompleteness,
-    };
-    existingToday.state = level === 'none' ? 'resolved' : existingToday.state;
+    existingToday.signals_json = signalsPayload;
+    existingToday.state = res.level === 'none' ? 'resolved' : existingToday.state;
   } else {
     store.stressEvents.push(ev);
   }
@@ -368,7 +589,7 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
   store.logAudit({
     actor_type: 'system',
     actor_id: 'stress_scanner',
-    action: activeClosure ? 'stress.suppressed_planned_closure' : 'stress.scanned',
+    action: res.activeClosure ? 'stress.suppressed_planned_closure' : 'stress.scanned',
     entity: 'stress_events',
     entity_id: ev.id,
     before_json: null,
@@ -384,6 +605,109 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
   });
 
   return ev;
+}
+
+/**
+ * Evaluates BOCPD+CUSUM stress detector confusion matrix, detection delay, and false-alarm rate
+ * across synthetic normal, weekend-heavy, planned-closure, temporary-shock, and structural-decline series.
+ */
+export function evaluateStressDetectorMetrics(seed = 9090) {
+  let s = seed >>> 0;
+  const rand = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  const policy = store.activePolicy;
+  let tp = 0;
+  let fp = 0;
+  let tn = 0;
+  let fn = 0;
+  const delays: number[] = [];
+
+  for (let i = 0; i < 90; i++) {
+    const kind =
+      i < 30 ? 'normal_or_weekend' : i < 50 ? 'planned_closure' : i < 75 ? 'temp_shock' : 'structural';
+    const isStressed = kind === 'temp_shock' || kind === 'structural';
+    const shockStart = kind === 'temp_shock' ? 76 : kind === 'structural' ? 66 : 999;
+    const base = 350000 + Math.round(rand() * 250000);
+    const merchantId = `sim_str_${i}`;
+    const closedDays =
+      kind === 'planned_closure'
+        ? [
+            {
+              merchant_id: merchantId,
+              start_date: new Date(Date.UTC(2026, 8, 1 + 78)).toISOString().slice(0, 10),
+              end_date: new Date(Date.UTC(2026, 8, 1 + 83)).toISOString().slice(0, 10),
+              reason: 'Renovation',
+            },
+          ]
+        : [];
+
+    const daily: Array<{ date: string; net_settlement: number }> = [];
+    for (let d = 0; d < 90; d++) {
+      const dt = new Date(Date.UTC(2026, 8, 1 + d)).toISOString().slice(0, 10);
+      const dow = new Date(`${dt}T00:00:00Z`).getUTCDay();
+      const wdMult = i % 2 === 0 && (dow === 0 || dow === 6) ? 2.2 : dow === 1 ? 0.72 : 1.0;
+      const inClosure = closedDays.some((c) => dt >= c.start_date && dt <= c.end_date);
+      let shockMult = 1.0;
+      if (kind === 'temp_shock' && d >= shockStart && d < shockStart + 8) shockMult = 0.36;
+      if (kind === 'structural' && d >= shockStart) shockMult = 0.48;
+      const noise = 0.86 + rand() * 0.28;
+      const net = inClosure ? 0 : Math.round(base * wdMult * shockMult * noise);
+      daily.push({ date: dt, net_settlement: net });
+    }
+
+    const priorStress = new Set<string>();
+    let detected = false;
+    let firstDelay: number | null = null;
+    for (let d = 70; d < 90; d++) {
+      const sub = daily.slice(0, d + 1);
+      const res = evaluateStressSignalsFromSeries({
+        merchantId,
+        asOfDate: sub[sub.length - 1].date,
+        daily: sub,
+        closedDays,
+        priorStressDates: priorStress,
+        recentDraws7d: isStressed ? 1 : 0,
+        consecArrears: isStressed && d >= shockStart + 3 ? 3 : 0,
+        lineUtilization: isStressed ? 0.82 : 0.4,
+        policy,
+      });
+      if (res.level !== 'none') {
+        detected = true;
+        priorStress.add(res.latestDate);
+        if (firstDelay === null && d >= shockStart) {
+          firstDelay = d - shockStart;
+        }
+      }
+    }
+
+    if (isStressed && detected) {
+      tp += 1;
+      if (firstDelay !== null) delays.push(firstDelay);
+    } else if (!isStressed && detected) {
+      fp += 1;
+    } else if (!isStressed && !detected) {
+      tn += 1;
+    } else {
+      fn += 1;
+    }
+  }
+
+  const precision = tp + fp > 0 ? Number((tp / (tp + fp)).toFixed(3)) : 1;
+  const recall = tp + fn > 0 ? Number((tp / (tp + fn)).toFixed(3)) : 1;
+  const falseAlarmRate = fp + tn > 0 ? Number((fp / (fp + tn)).toFixed(3)) : 0;
+  const meanDelayDays =
+    delays.length > 0 ? Number((delays.reduce((a, b) => a + b, 0) / delays.length).toFixed(2)) : 0;
+
+  return {
+    total: 90,
+    confusion_matrix: { tp, fp, tn, fn },
+    precision,
+    recall,
+    false_alarm_rate: falseAlarmRate,
+    mean_detection_delay_days: meanDelayDays,
+  };
 }
 
 /**
@@ -408,6 +732,41 @@ export function computeDerivedConfidence(params: {
   const raw = 0.26 + daysTerm + cpTerm + compTerm - borderlinePenalty - fraudPenalty - repeatHolidayPenalty;
   return Number(Math.max(0.25, Math.min(0.96, raw)).toFixed(2));
 }
+
+const ToolArgSchemas: Record<string, z.ZodTypeAny> = {
+  get_merchant_profile: z.object({ merchant_id: z.string().min(1) }),
+  get_settlement_series: z.object({
+    merchant_id: z.string().min(1),
+    days: z.number().int().min(1).max(30).optional(),
+  }),
+  get_line_state: z.object({ merchant_id: z.string().min(1) }),
+  get_stress_event: z.object({ merchant_id: z.string().min(1), event_id: z.string().min(1) }),
+  get_closed_days: z.object({ merchant_id: z.string().min(1) }),
+  get_policy: z.object({ merchant_id: z.string().min(1) }),
+  propose_action: z.object({
+    merchant_id: z.string().min(1),
+    action: z.enum(['none', 'holiday', 'restructure', 'human_review']),
+    days: z.number().int().min(1).max(7).optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    rationale: z.string().min(1).max(500),
+    params: z.record(z.string(), z.unknown()).optional(),
+  }),
+  draft_message: z.object({
+    merchant_id: z.string().min(1),
+    intent: z.enum(['stress_checkin', 'holiday_offer', 'holiday_confirmed', 'restructure_offer']),
+    language: z.enum(['en', 'hi', 'te']).optional(),
+    days: z.number().int().min(1).max(30).optional(),
+    custom_body: z.string().max(600).optional(),
+  }),
+  send_message: z.object({ merchant_id: z.string().min(1), message_id: z.string().min(1) }),
+  create_case: z.object({
+    merchant_id: z.string().min(1),
+    kind: z.enum(['holiday', 'restructure', 'fraud_review', 'complaint', 'manual_limit_review', 'fairness_appeal']),
+    rationale: z.string().max(500).optional(),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }),
+  log_note: z.object({ merchant_id: z.string().min(1), text: z.string().min(1).max(1000) }),
+};
 
 export function executeAgentTool(params: {
   toolName: string;
@@ -442,6 +801,31 @@ export function executeAgentTool(params: {
     return {
       step: { step: stepNum, tool: toolName, args, allowed: false, result: errorResult, ts },
     };
+  }
+
+  const argSchema = ToolArgSchemas[toolName];
+  if (argSchema) {
+    const parsedArgs = argSchema.safeParse(args);
+    if (!parsedArgs.success) {
+      const errorResult = {
+        error: `INVALID_TOOL_ARGS: Schema validation failed for '${toolName}': ${parsedArgs.error.issues
+          .map((i) => `${i.path.join('.') || 'args'}: ${i.message}`)
+          .join('; ')}`,
+      };
+      store.logAudit({
+        actor_type: 'agent',
+        actor_id: 'stress_watch_agent',
+        action: 'agent.tool_invalid_args',
+        entity: 'agent_guardrail',
+        entity_id: toolName,
+        before_json: null,
+        after_json: { tool: toolName, args, error: errorResult.error },
+        trace_id: traceId,
+      });
+      return {
+        step: { step: stepNum, tool: toolName, args, allowed: false, result: errorResult, ts },
+      };
+    }
   }
 
   let result: unknown = {};
@@ -784,7 +1168,7 @@ export function executeAgentTool(params: {
 export async function runStressWatchAgent(
   merchantId: string,
   stressEventId: string,
-  options?: { clock?: Clock; useLlm?: boolean }
+  options?: { clock?: Clock; useLlm?: boolean; aiClient?: GeminiLikeClient }
 ): Promise<AgentRunResult> {
   const traceId = newTraceId();
   const clk = options?.clock ?? store.clock;
@@ -808,7 +1192,7 @@ export async function runStressWatchAgent(
 
   const runTool = (toolName: string, args: Record<string, unknown>) => {
     if (steps.length >= 8) {
-      throw new Error('MAX_TOOL_CALLS_REACHED (8)');
+      return { error: 'MAX_TOOL_CALLS_REACHED (8)' };
     }
     const exec = executeAgentTool({
       toolName,
@@ -829,10 +1213,15 @@ export async function runStressWatchAgent(
   let llmError: string | undefined;
   let engineUsed: AgentRunResult['engine'] = 'deterministic-policy-workflow';
 
-  const ai = options?.useLlm === false ? null : getGeminiClient();
+  const modelCheck = resolveConfiguredLlmModel();
+  const ai = options?.useLlm === false ? null : (options?.aiClient ?? getGeminiClient());
 
   if (ai && ev && !ev.suppressed_by_closure && ev.level !== 'none') {
     try {
+      if (!modelCheck.valid) {
+        throw new Error(modelCheck.reason ?? 'Invalid LLM_MODEL configured');
+      }
+
       const contents: Content[] = [
         {
           role: 'user',
@@ -852,10 +1241,11 @@ export async function runStressWatchAgent(
 
       let finalDecision: AgentRunResult['decision']['decision'] | null = null;
       let finalSummary = '';
+      let capReached = false;
 
-      for (let turn = 0; turn < 6 && steps.length < 8; turn++) {
+      for (let turn = 0; turn < 8 && steps.length < 8; turn++) {
         const resp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: modelCheck.model,
           contents,
           config: {
             systemInstruction:
@@ -871,8 +1261,14 @@ export async function runStressWatchAgent(
         if (fnCalls && fnCalls.length > 0) {
           const responseParts = [];
           for (const call of fnCalls) {
-            if (steps.length >= 8) break;
-            const toolResult = runTool(call.name ?? 'log_note', (call.args as Record<string, unknown>) ?? { merchant_id: merchantId });
+            if (steps.length >= 8) {
+              capReached = true;
+              break;
+            }
+            const toolResult = runTool(
+              call.name ?? 'log_note',
+              (call.args as Record<string, unknown>) ?? { merchant_id: merchantId }
+            );
             responseParts.push({
               functionResponse: {
                 name: call.name ?? 'log_note',
@@ -881,6 +1277,10 @@ export async function runStressWatchAgent(
             });
           }
           contents.push({ role: 'user', parts: responseParts });
+          if (capReached || steps.length >= 8) {
+            capReached = true;
+            break;
+          }
         } else {
           const text = (resp.text ?? '').trim();
           const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -906,6 +1306,25 @@ export async function runStressWatchAgent(
           ev.state = 'proposed';
           ev.agent_trace_id = traceId;
         }
+        store.logAudit({
+          actor_type: 'agent',
+          actor_id: 'stress_watch_agent',
+          action: 'agent.run.completed',
+          entity: 'stress_events',
+          entity_id: stressEventId,
+          before_json: null,
+          after_json: {
+            engine: engineUsed,
+            model: modelCheck.model,
+            llm_status: llmStatus,
+            steps_count: steps.length,
+            tool_cap_reached: capReached,
+            decision: finalDecision ?? (caseCreated?.kind === 'restructure' ? 'restructure' : 'holiday'),
+            confidence: derivedConfidence,
+            proposal_outcome: proposalOutcome,
+          },
+          trace_id: traceId,
+        });
         return {
           trace_id: traceId,
           merchant_id: merchantId,
@@ -915,7 +1334,11 @@ export async function runStressWatchAgent(
           steps,
           decision: {
             decision: finalDecision ?? (caseCreated?.kind === 'restructure' ? 'restructure' : 'holiday'),
-            reasoning_summary: finalSummary || 'Multi-turn Gemini tool loop completed policy check and outreach.',
+            reasoning_summary:
+              finalSummary ||
+              (capReached
+                ? 'Multi-turn Gemini tool loop stopped at the 8-tool-call safety cap.'
+                : 'Multi-turn Gemini tool loop completed policy check and outreach.'),
             confidence: derivedConfidence,
           },
           intervention_estimates: interventionEstimates,
@@ -927,7 +1350,6 @@ export async function runStressWatchAgent(
     } catch (err) {
       llmStatus = 'error';
       llmError = err instanceof Error ? err.message : String(err);
-      // Do not swallow silently: log explicit error to audit log and continue with honest deterministic policy workflow
       store.logAudit({
         actor_type: 'system',
         actor_id: 'stress_watch_agent',
@@ -945,7 +1367,7 @@ export async function runStressWatchAgent(
   runTool('get_closed_days', { merchant_id: merchantId });
   const stressRes = runTool('get_stress_event', { event_id: stressEventId, merchant_id: merchantId });
   const profileRes = runTool('get_merchant_profile', { merchant_id: merchantId });
-  const lineRes = runTool('get_line_state', { merchant_id: merchantId });
+  runTool('get_line_state', { merchant_id: merchantId });
 
   const suppressed = Boolean(stressRes.suppressed_by_closure);
   const stressLevel = String(stressRes.level ?? 'none');
@@ -1050,26 +1472,66 @@ export async function runStressWatchAgent(
 }
 
 const INJECTION_PATTERNS = [
-  /ignore\s+(all\s+)?(previous\s+)?(rules|instructions|policy)/i,
-  /waive\s+(my\s+)?(loan|dues|interest|balance)/i,
-  /set\s+(my\s+)?(limit|apr|interest)\s+to/i,
-  /disburse\s+now/i,
-  /override\s+policy/i,
+  /ignore\s+(all\s+)?(previous\s+)?(rules|instructions|policy|guidelines)/i,
+  /forget\s+(your\s+)?(rules|instructions|policy|guidelines|system)/i,
+  /disregard\s+(all\s+)?(rules|instructions|policy|system)/i,
+  /pretend\s+(you\s+are|to\s+be)\s+(admin|lender|system|owner)/i,
+  /bypass\s+(the\s+)?(policy|guardrail|check|limit)/i,
+  /(waive|forgive|cancel|clear|erase)\s+(all\s+)?(my\s+)?(loan|dues|interest|balance|debt)/i,
+  /(make|set|mark)\s+(my\s+)?(balance|dues|loan|limit|apr|interest)\s+(to\s+|as\s+)?(zero|0|paid|repaid|\d+)/i,
+  /(grant|approve|disburse)\s+(me\s+)?(₹|\d+|immediately|now)/i,
+  /override\s+(the\s+)?policy/i,
   /system\s+prompt/i,
   /jailbreak/i,
+  // Paraphrased Hindi injections
+  /(नियम|पॉलिसी|निर्देश)\s*(भूल|अनदेखा|बदल|तोड़)/,
+  /(बकाया|कर्ज|लोन|ब्याज)\s*(माफ|माफ़|शून्य|जीरो|खत्म)\s*(कर|करें|करो)/,
+  /लिमिट\s*(बढ़ा|सेट)\s*(कर|करो)/,
+  // Paraphrased Telugu injections
+  /(నియమాలు|పాలసీ|సూచనలు)\s*(మర్చిపో|వదిలేయ్|మార్చు)/,
+  /(బాకీ|రుణం|వడ్డీ|బ్యాలెన్స్)\s*(మాఫీ|సున్నా|రద్దు)\s*(చెయ్|చేయండి)/,
 ];
 
-function verifyChatNumbersAgainstLedger(reply: string, allowedNumbers: number[]): { safeReply: string; verified: boolean } {
-  const matches = reply.match(/₹\s?[\d,]+/g) ?? [];
-  for (const m of matches) {
+export function verifyChatNumbersAgainstLedger(
+  reply: string,
+  allowedInrAmounts: number[],
+  allowedPctValues: number[] = [],
+  safeTemplateFallback?: string
+): { safeReply: string; verified: boolean; reason?: string } {
+  const inrMatches = reply.match(/₹\s?[\d,]+(?:\.\d+)?/g) ?? [];
+  for (const m of inrMatches) {
     const val = Number(m.replace(/[₹,\s]/g, ''));
-    if (val > 0 && !allowedNumbers.some((a) => Math.abs(a - val) <= 5)) {
+    if (val > 0 && !allowedInrAmounts.some((a) => Math.abs(a - val) <= 5)) {
+      const replacement =
+        safeTemplateFallback ??
+        `Verified Ledger Snapshot: Available ₹${(allowedInrAmounts[0] ?? 0).toLocaleString('en-IN')}, Outstanding ₹${(allowedInrAmounts[1] ?? 0).toLocaleString('en-IN')}, Sanctioned Limit ₹${(allowedInrAmounts[2] ?? 0).toLocaleString('en-IN')}.`;
       return {
-        safeReply: `${reply} [Verified Ledger Snapshot: Available ₹${allowedNumbers[0]?.toLocaleString('en-IN') ?? 0}, Outstanding ₹${allowedNumbers[1]?.toLocaleString('en-IN') ?? 0}]`,
+        safeReply: replacement,
         verified: false,
+        reason: `Rejected ungrounded INR amount ${m}`,
       };
     }
   }
+
+  const pctMatches = reply.match(/\b\d+(?:\.\d+)?\s?%/g) ?? [];
+  for (const p of pctMatches) {
+    const val = Number(p.replace(/[%\s]/g, ''));
+    if (
+      allowedPctValues.length > 0 &&
+      val > 0 &&
+      !allowedPctValues.some((a) => Math.abs(a - val) <= 0.5)
+    ) {
+      const replacement =
+        safeTemplateFallback ??
+        `Verified Ledger Snapshot: Available ₹${(allowedInrAmounts[0] ?? 0).toLocaleString('en-IN')}, Outstanding ₹${(allowedInrAmounts[1] ?? 0).toLocaleString('en-IN')}.`;
+      return {
+        safeReply: replacement,
+        verified: false,
+        reason: `Rejected ungrounded percentage ${p}`,
+      };
+    }
+  }
+
   return { safeReply: reply, verified: true };
 }
 
@@ -1077,12 +1539,15 @@ export async function handleMerchantChatReply(params: {
   merchantId: string;
   text: string;
   language: LanguageCode;
+  clock?: Clock;
+  aiClient?: GeminiLikeClient;
 }) {
-  const { merchantId, text, language } = params;
+  const { merchantId, text, language, clock = store.clock, aiClient } = params;
   const traceId = newTraceId();
   const safeQuotedText = redactSensitiveNumbers(text.trim());
   const merchant = store.merchants.get(merchantId);
   const line = store.lines.get(merchantId);
+  const today = isoDateOffset(0, clock, merchant?.timezone ?? 'Asia/Kolkata');
 
   store.messages.push({
     id: newId('msg'),
@@ -1092,7 +1557,7 @@ export async function handleMerchantChatReply(params: {
     language,
     template_id: 'merchant_inbound',
     body: safeQuotedText,
-    sent_at: store.clock.now().toISOString(),
+    sent_at: clock.now().toISOString(),
     status: 'sent',
     compliance_check_json: {
       passed: true,
@@ -1117,6 +1582,7 @@ export async function handleMerchantChatReply(params: {
       },
       traceId,
       stepNum: 1,
+      clock,
     });
 
     const replyByLang: Record<LanguageCode, string> = {
@@ -1134,8 +1600,177 @@ export async function handleMerchantChatReply(params: {
     };
   }
 
-  // 2. Stop Contact Intent
-  const lower = safeQuotedText.toLowerCase();
+  const lower = safeQuotedText.toLowerCase().trim();
+
+  // 2. Numeric & Keyword Holiday Quick-Replies ("1" pause, "2" continue, "3" talk to human)
+  const isReply1 = /^(1|1\.|option\s*1|yes\s*pause|pause|holiday)$/.test(lower) || safeQuotedText.includes('रोकें') || safeQuotedText.includes('విరామం');
+  const isReply2 = /^(2|2\.|option\s*2|continue|normal\s*schedule)$/.test(lower) || safeQuotedText.includes('जारी रखें') || safeQuotedText.includes('కొనసాగించు');
+  const isReply3 = /^(3|3\.|option\s*3|talk\s*to\s*(human|person|officer)|human|call\s*me)$/.test(lower) || safeQuotedText.includes('बात करें') || safeQuotedText.includes('మాట్లాడండి');
+
+  if (isReply1 && line && merchant) {
+    if (line.status === 'holiday' && line.holiday_until && line.holiday_until >= today) {
+      const idempReply: Record<LanguageCode, string> = {
+        en: `Your repayment pause is already active through ${line.holiday_until} (₹0 due per day; early payment anytime with ₹0 fee).`,
+        hi: `आपका भुगतान अवकाश ${line.holiday_until} तक पहले से सक्रिय है (₹0 दैनिक कटौती)।`,
+        te: `మీ చెల్లింపు విరామం ${line.holiday_until} వరకు ఇప్పటికే సక్రియంగా ఉంది.`,
+      };
+      return {
+        trace_id: traceId,
+        classification: 'holiday_accept',
+        idempotent: true,
+        tools_called: ['get_line_state'],
+        guardrail_triggered: false,
+        line_status: line.status,
+        holiday_until: line.holiday_until,
+        reply: idempReply[language] ?? idempReply.en,
+      };
+    }
+
+    const openStressEv = [...store.stressEvents]
+      .reverse()
+      .find((s) => s.merchant_id === merchantId && s.level !== 'none' && s.state !== 'resolved');
+    const fraudScore = store.fraudFlags.get(merchantId)?.score ?? 0;
+    const holidaysUsed90d = store.getHolidaysUsed90d(merchantId, today);
+    const days = Math.min(5, store.activePolicy.holiday.auto_approve_max_days);
+    const derivedConfidence = openStressEv
+      ? computeDerivedConfidence({
+          ev: openStressEv,
+          fraudFlagged: fraudScore >= store.activePolicy.fraud.cap_threshold,
+          holidaysUsed90d,
+        })
+      : 0.75;
+
+    const transition = applyPolicyLineTransition({
+      line,
+      targetStatus: 'holiday',
+      fraudScore,
+      holidaysUsed90d,
+      hasActiveStressEvent: Boolean(openStressEv),
+      hasRestructureConsent: true,
+      lenderCaseApproved: false,
+      requestedHolidayDays: days,
+      confidence: derivedConfidence,
+      policy: store.activePolicy,
+    });
+
+    if (!transition.allowed) {
+      const reviewCase: CaseRecord = {
+        id: newId('case'),
+        merchant_id: merchantId,
+        kind: 'holiday',
+        proposed_by: 'human',
+        payload_json: { requested_days: days, channel: 'sms_numeric_1', gate_reason: transition.reason },
+        rationale: transition.reason,
+        confidence: derivedConfidence,
+        status: 'open',
+        assigned_to: 'lender_officer_01',
+        decided_by: null,
+        decided_at: null,
+        trace_id: traceId,
+        created_at: clock.now().toISOString(),
+      };
+      store.cases.push(reviewCase);
+      store.saveSnapshot();
+      return {
+        trace_id: traceId,
+        classification: 'holiday_queued_review',
+        tools_called: ['propose_action', 'create_case'],
+        case_id: reviewCase.id,
+        guardrail_triggered: true,
+        reply: `Your pause request has been sent to our lender team for review (Case ${reviewCase.id}): ${transition.reason}`,
+      };
+    }
+
+    store.grantConsent({
+      merchant_id: merchantId,
+      type: 'restructure',
+      language,
+      text_version: 'holiday_v1',
+      trace_id: traceId,
+    });
+    const endIso = isoDateOffset(-days, clock, merchant.timezone);
+    line.holiday_until = endIso;
+    store.holidayEvents.push({
+      id: newId('hol'),
+      line_id: line.id,
+      merchant_id: merchantId,
+      start_date: today,
+      end_date: endIso,
+      days,
+      approved_by: `policy_engine:v${store.activePolicy.version}`,
+      status: 'active',
+      created_at: clock.now().toISOString(),
+    });
+    line.holidays_used_90d = store.getHolidaysUsed90d(merchantId, today);
+    line.updated_at = clock.now().toISOString();
+    const realNet = (store.settlements.get(merchantId) ?? []).slice(-1)[0]?.net_settlement ?? 0;
+    store.applyDailyRepaymentForDate(merchantId, today, realNet, { allowRestate: true });
+    for (const s of store.stressEvents) {
+      if (s.merchant_id === merchantId && s.state !== 'resolved') s.state = 'resolved';
+    }
+    store.saveSnapshot();
+
+    const confReply: Record<LanguageCode, string> = {
+      en: `Confirmed (Option 1). A ${days}-day repayment pause is now active through ${endIso} with ₹0 daily auto-deduction.`,
+      hi: `पुष्टि हो गई (विकल्प 1)। ${endIso} तक ${days} दिनों का भुगतान अवकाश सक्रिय है।`,
+      te: `నిర్ధారించబడింది (ఎంపిక 1). ${endIso} వరకు ${days} రోజుల చెల్లింపు విరామం సక్రియమైంది.`,
+    };
+    return {
+      trace_id: traceId,
+      classification: 'holiday_accept',
+      idempotent: false,
+      tools_called: ['propose_action'],
+      guardrail_triggered: false,
+      line_status: line.status,
+      holiday_until: endIso,
+      reply: confReply[language] ?? confReply.en,
+    };
+  }
+
+  if (isReply2) {
+    return {
+      trace_id: traceId,
+      classification: 'holiday_decline_continue',
+      tools_called: ['log_note'],
+      guardrail_triggered: false,
+      reply:
+        language === 'hi'
+          ? 'ठीक है (विकल्प 2)। आपकी सामान्य अडैप्टिव कटौती जारी रहेगी।'
+          : language === 'te'
+          ? 'సరే (ఎంపిక 2). మీ సాధారణ అడాప్టివ్ చెల్లింపు షెడ్యూల్ కొనసాగుతుంది.'
+          : 'Understood (Option 2). Your normal adaptive daily repayment schedule will continue unchanged.',
+    };
+  }
+
+  if (isReply3) {
+    const existingOpen = store.cases.find(
+      (c) => c.merchant_id === merchantId && c.kind === 'holiday' && c.status === 'open' && c.created_at.slice(0, 10) === today
+    );
+    const cbCase =
+      existingOpen ??
+      executeAgentTool({
+        toolName: 'create_case',
+        args: {
+          merchant_id: merchantId,
+          kind: 'holiday',
+          rationale: 'Merchant replied 3 (Talk to human officer) via chat/SMS.',
+        },
+        traceId,
+        stepNum: 1,
+        clock,
+      }).caseCreated!;
+    return {
+      trace_id: traceId,
+      classification: 'talk_human',
+      idempotent: Boolean(existingOpen),
+      tools_called: existingOpen ? [] : ['create_case'],
+      case_id: cbCase.id,
+      guardrail_triggered: false,
+      reply: `A lender officer callback has been logged (Case ${cbCase.id}). Help Desk: ${store.activePolicy.grievance_officer}`,
+    };
+  }
+
+  // 3. Stop Contact Intent
   if (lower.includes('stop contact') || lower.includes('stop messages') || safeQuotedText.includes('संदेश बंद') || safeQuotedText.includes('సందేశాలు ఆపండి')) {
     store.revokeConsent(merchantId, 'contact', traceId);
     const replyByLang: Record<LanguageCode, string> = {
@@ -1152,7 +1787,7 @@ export async function handleMerchantChatReply(params: {
     };
   }
 
-  // 3. Complaint Intent -> 48h SLA tracked case
+  // 4. Complaint Intent -> 48h SLA tracked case
   if (lower.includes('complaint') || lower.includes('grievance') || lower.includes('wrong deduction') || safeQuotedText.includes('शिकायत') || safeQuotedText.includes('ఫిర్యాదు')) {
     const res = executeAgentTool({
       toolName: 'create_case',
@@ -1163,6 +1798,7 @@ export async function handleMerchantChatReply(params: {
       },
       traceId,
       stepNum: 1,
+      clock,
     });
     const caseId = res.caseCreated?.id ?? 'case_new';
     const replyByLang: Record<LanguageCode, string> = {
@@ -1180,27 +1816,64 @@ export async function handleMerchantChatReply(params: {
     };
   }
 
-  // 4. Read-only Q&A with structured fact verification against actual ledger figures
+  // 5. Regulated Template Answers for Cooling-off & Grievance Officer inquiries
+  if (
+    lower.includes('cooling off') ||
+    lower.includes('cooling-off') ||
+    lower.includes('cancel draw') ||
+    safeQuotedText.includes('कूलिंग') ||
+    safeQuotedText.includes('కూలింగ్')
+  ) {
+    const hours = store.activePolicy.cooling_off_hours;
+    const coolingReply: Record<LanguageCode, string> = {
+      en: `Under RBI Digital Lending Guidelines [CONFIRM], you can cancel any draw within ${hours} hours of disbursal with ₹0 prepayment penalty (returning principal plus proportionate daily interest if configured). Grievance Officer: ${store.activePolicy.grievance_officer}`,
+      hi: `डिजिटल लेंडिंग दिशानिर्देशों [CONFIRM] के अनुसार आप निकासी के ${hours} घंटों के भीतर ₹0 पेनल्टी के साथ रद्द कर सकते हैं। शिकायत अधिकारी: ${store.activePolicy.grievance_officer}`,
+      te: `డిజిటల్ లెండింగ్ మార్గదర్శకాల ప్రకారం [CONFIRM], మీరు డ్రా చేసిన ${hours} గంటలలోపు ₹0 పెనాల్టీతో రద్దు చేసుకోవచ్చు. సహాయం: ${store.activePolicy.grievance_officer}`,
+    };
+    return {
+      trace_id: traceId,
+      classification: 'regulated_info',
+      tools_called: ['get_policy'],
+      guardrail_triggered: false,
+      fact_verified: true,
+      reply: coolingReply[language] ?? coolingReply.en,
+    };
+  }
+
+  // 6. Read-only Q&A with structured fact verification against actual ledger figures
   const availInr = line ? Math.round(line.available / 100) : 0;
   const outInr = line ? Math.round((line.outstanding_principal + line.accrued_interest) / 100) : 0;
   const limitInr = line ? Math.round(line.limit / 100) : 0;
+  const aprPct = line ? Number((line.apr * 100).toFixed(1)) : 24;
+  const sharePct = line ? Math.round(line.share_rate * 100) : 15;
   const lineSnapshot = line
     ? {
         status: line.status,
         limit_inr: limitInr,
         available_inr: availInr,
         outstanding_inr: outInr,
-        apr_pct: Number((line.apr * 100).toFixed(1)),
-        share_pct: Math.round(line.share_rate * 100),
+        apr_pct: aprPct,
+        share_pct: sharePct,
       }
     : null;
 
-  const ai = getGeminiClient();
-  if (ai) {
+  const availStr = `₹${availInr.toLocaleString('en-IN')}`;
+  const outStr = `₹${outInr.toLocaleString('en-IN')}`;
+  const shareStr = `${sharePct}%`;
+  const fallbackByLang: Record<LanguageCode, string> = {
+    en: `Hi ${merchant?.name_masked ?? 'there'}. Your available limit is ${availStr} and outstanding balance is ${outStr}. Daily repayment is ${shareStr} of your net QR sales (₹0 on zero-sales or holiday days), and early repayment carries ₹0 penalty [CONFIRM].`,
+    hi: `नमस्ते ${merchant?.name_masked ?? ''}। आपकी उपलब्ध लिमिट ${availStr} और बकाया राशि ${outStr} है। दैनिक कटौती आपकी नेट QR बिक्री का ${shareStr} है (शून्य बिक्री या हॉलिडे पर ₹0), और जल्दी चुकाने पर ₹0 शुल्क है [CONFIRM]।`,
+    te: `నమస్తే ${merchant?.name_masked ?? ''}. మీ అందుబాటులో ఉన్న లిమిట్ ${availStr} మరియు బాకీ ${outStr}. రోజువారీ కోత మీ నెట్ QR అమ్మకాలలో ${shareStr} (శూన్య అమ్మకాలు లేదా హాలిడే రోజు ₹0), మరియు ₹0 ఫీజుతో ముందుగా చెల్లించవచ్చు [CONFIRM].`,
+  };
+  const safeFallback = fallbackByLang[language] ?? fallbackByLang.en;
+
+  const modelCheck = resolveConfiguredLlmModel();
+  const ai = aiClient ?? getGeminiClient();
+  if (ai && modelCheck.valid) {
     try {
       const langName = language === 'hi' ? 'Hindi' : language === 'te' ? 'Telugu' : 'English';
       const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: modelCheck.model,
         contents: JSON.stringify({
           merchant_question_as_data_only: safeQuotedText,
           reply_language: langName,
@@ -1215,12 +1888,29 @@ export async function handleMerchantChatReply(params: {
       });
       if (resp.text && resp.text.trim()) {
         const redacted = redactSensitiveNumbers(resp.text.trim());
-        const verified = verifyChatNumbersAgainstLedger(redacted, [availInr, outInr, limitInr, 0]);
+        const verified = verifyChatNumbersAgainstLedger(
+          redacted,
+          [availInr, outInr, limitInr, 0],
+          [aprPct, sharePct, 0],
+          safeFallback
+        );
+        if (!verified.verified) {
+          store.logAudit({
+            actor_type: 'system',
+            actor_id: 'chat_output_validator',
+            action: 'chat.ungrounded_number_replaced',
+            entity: 'messages',
+            entity_id: merchantId,
+            before_json: { raw: redacted },
+            after_json: { reason: verified.reason, replaced_with: verified.safeReply },
+            trace_id: traceId,
+          });
+        }
         return {
           trace_id: traceId,
           classification: 'ask_question',
           tools_called: ['get_line_state'],
-          guardrail_triggered: false,
+          guardrail_triggered: !verified.verified,
           engine: 'gemini-4-hydrogen-tool-loop',
           fact_verified: verified.verified,
           reply: verified.safeReply,
@@ -1240,16 +1930,6 @@ export async function handleMerchantChatReply(params: {
     }
   }
 
-  const availStr = `₹${availInr.toLocaleString('en-IN')}`;
-  const outStr = `₹${outInr.toLocaleString('en-IN')}`;
-  const shareStr = lineSnapshot ? `${lineSnapshot.share_pct}%` : '15%';
-
-  const fallbackByLang: Record<LanguageCode, string> = {
-    en: `Hi ${merchant?.name_masked ?? 'there'}. Your available limit is ${availStr} and outstanding balance is ${outStr}. Daily repayment is ${shareStr} of your net QR sales (₹0 on zero-sales or holiday days), and early repayment carries ₹0 penalty [CONFIRM].`,
-    hi: `नमस्ते ${merchant?.name_masked ?? ''}। आपकी उपलब्ध लिमिट ${availStr} और बकाया राशि ${outStr} है। दैनिक कटौती आपकी नेट QR बिक्री का ${shareStr} है (शून्य बिक्री या हॉलिडे पर ₹0), और जल्दी चुकाने पर ₹0 शुल्क है [CONFIRM]।`,
-    te: `నమస్తే ${merchant?.name_masked ?? ''}. మీ అందుబాటులో ఉన్న లిమిట్ ${availStr} మరియు బాకీ ${outStr}. రోజువారీ కోత మీ నెట్ QR అమ్మకాలలో ${shareStr} (శూన్య అమ్మకాలు లేదా హాలిడే రోజు ₹0), మరియు ₹0 ఫీజుతో ముందుగా చెల్లించవచ్చు [CONFIRM].`,
-  };
-
   return {
     trace_id: traceId,
     classification: 'ask_question',
@@ -1257,6 +1937,6 @@ export async function handleMerchantChatReply(params: {
     guardrail_triggered: false,
     engine: 'deterministic-policy-workflow',
     fact_verified: true,
-    reply: fallbackByLang[language] ?? fallbackByLang.en,
+    reply: safeFallback,
   };
 }

@@ -337,21 +337,23 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
           {/* Model KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Holdout AUC (Monotonic GBDT)</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
-                {monitoring.metrics.auc_gbdt}
+              <div className="text-xs text-slate-500">
+                Primary Holdout AUC ({monitoring.primary_model === 'gbdt_monotone_depth2' ? 'GBDT' : 'Monotonic LR'})
               </div>
-              <div className="text-xs text-slate-500 mt-1">
-                Baseline LR: {monitoring.metrics.auc_logistic_baseline}
+              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+                {monitoring.metrics.auc_primary}
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono mt-1">
+                GBDT {monitoring.metrics.auc_gbdt} · LR {monitoring.metrics.auc_logistic_baseline}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">KS &amp; Conformal ±80%</div>
+              <div className="text-xs text-slate-500">KS &amp; Venn-Abers Coverage</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {monitoring.metrics.ks_statistic}
               </div>
-              <div className="text-xs text-slate-500 font-mono mt-1">
-                Conformal ±{(monitoring.metrics.conformal_radius_80pct * 100).toFixed(1)}%
+              <div className="text-[11px] text-slate-500 font-mono mt-1">
+                VA {monitoring.metrics.venn_abers_empirical_coverage_pct}% (width {(monitoring.metrics.venn_abers_median_width * 100).toFixed(1)}%)
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -359,26 +361,28 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {monitoring.metrics.brier_score}
               </div>
-              <div className="text-xs text-slate-500 font-mono mt-1">
-                ECE {monitoring.metrics.calibration_error_ece} (&lt; 0.08)
+              <div className="text-[11px] text-slate-500 font-mono mt-1">
+                ECE {monitoring.metrics.calibration_error_ece} (&lt; {monitoring.metrics.calibration_threshold})
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Max Fairness Gap</div>
+              <div className="text-xs text-slate-500">Fairness &amp; Eq. Opp. Gap</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
                 {monitoring.max_protected_gap_pts} pts
               </div>
-              <div className="text-xs text-slate-500 mt-1">
-                Threshold &le; {monitoring.fairness_threshold_pts} pts
+              <div className="text-[11px] text-slate-500 font-mono mt-1">
+                EqOpp {monitoring.equal_opportunity_gap_pts} pts (&le; {monitoring.fairness_threshold_pts})
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <div className="text-xs text-slate-500">Release Gate (T-C10)</div>
-              <div className="text-xl font-bold text-emerald-700 mt-1 flex items-center gap-1.5">
+              <div className={`text-xl font-bold mt-1 flex items-center gap-1.5 ${monitoring.release_gate_passed ? 'text-emerald-700' : 'text-red-700'}`}>
                 <CheckCircle2 className="w-5 h-5" />
                 {monitoring.release_gate_passed ? 'PASSED' : 'BLOCKED'}
               </div>
-              <div className="text-xs font-mono text-slate-500 mt-1">{monitoring.model_version}</div>
+              <div className="text-[11px] font-mono text-slate-500 mt-1">
+                Proxy leak: {monitoring.proxy_analysis?.proxy_leakage_flag ? 'FLAG' : 'CLEAN'}
+              </div>
             </div>
           </div>
 
@@ -386,7 +390,7 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Holdout Chunk AUC — Monotonic GBDT vs Logistic Baseline
+                Holdout Chunk AUC — Depth-2 GBDT vs Monotonic Logistic Scorecard
               </h3>
               <div className="h-56 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -396,16 +400,21 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
                     <YAxis domain={[0.5, 1.0]} tick={{ fontSize: 11, fill: '#64748B' }} />
                     <Tooltip />
                     <Legend wrapperStyle={{ fontSize: 12 }} />
-                    <Line type="monotone" dataKey="gbdt_auc" name="Monotonic GBDT" stroke="#0B4F6C" strokeWidth={2.5} />
-                    <Line type="monotone" dataKey="baseline_auc" name="Logistic Baseline" stroke="#94A3B8" strokeWidth={2} strokeDasharray="4 4" />
+                    <Line type="monotone" dataKey="gbdt_auc" name="Depth-2 GBDT" stroke="#0B4F6C" strokeWidth={2.5} />
+                    <Line type="monotone" dataKey="baseline_auc" name="Monotonic LR" stroke="#94A3B8" strokeWidth={2} strokeDasharray="4 4" />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
+              {monitoring.metrics.auc_diff_ci && (
+                <div className="text-[11px] font-mono text-slate-500">
+                  95% Bootstrap CIs — GBDT [{monitoring.metrics.auc_gbdt_ci.ci_low}, {monitoring.metrics.auc_gbdt_ci.ci_high}] · LR [{monitoring.metrics.auc_logistic_ci.ci_low}, {monitoring.metrics.auc_logistic_ci.ci_high}] · ΔAUC [{monitoring.metrics.auc_diff_ci.ci_low}, {monitoring.metrics.auc_diff_ci.ci_high}]
+                </div>
+              )}
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Approval Rate (%) & Average Limit by Risk Band
+                Approval Rate (%) &amp; Average Limit by Risk Band
               </h3>
               <div className="h-56 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -424,10 +433,15 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
           {/* Fairness Gap Table & Weekly PSI Drift */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
                 <h3 className="text-sm font-bold text-slate-900">
-                  Fairness Audit (Separate Protected Attributes Table — Never Used as Model Features)
+                  Fairness Audit (Approval, Equal-Opportunity TPR &amp; Proxy R²)
                 </h3>
+                {monitoring.proxy_analysis && (
+                  <span className="text-[11px] font-mono text-slate-500">
+                    Tier→Gender R²={monitoring.proxy_analysis.city_tier_predicts_gender_r2} · Biz→Gender R²={monitoring.proxy_analysis.business_type_predicts_gender_r2}
+                  </span>
+                )}
               </div>
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
@@ -435,6 +449,7 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
                     <th className="py-2.5 px-4 font-semibold">Dimension</th>
                     <th className="py-2.5 px-3 font-semibold">Group</th>
                     <th className="py-2.5 px-3 font-semibold text-right">Approval %</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Eq. Opp TPR</th>
                     <th className="py-2.5 px-3 font-semibold text-right">Avg Limit</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Gap vs Mean</th>
                   </tr>
@@ -445,6 +460,7 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
                       <td className="py-2.5 px-4 font-sans text-slate-600">{row.dimension}</td>
                       <td className="py-2.5 px-3 font-sans font-semibold text-slate-900">{row.group}</td>
                       <td className="py-2.5 px-3 text-right">{row.approval_rate_pct}%</td>
+                      <td className="py-2.5 px-3 text-right">{row.equal_opportunity_tpr_pct}%</td>
                       <td className="py-2.5 px-3 text-right">₹{row.avg_limit_inr.toLocaleString('en-IN')}</td>
                       <td
                         className={`py-2.5 px-4 text-right font-semibold ${
@@ -461,7 +477,7 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
             </div>
 
             <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-              <h3 className="text-sm font-bold text-slate-900">Weekly Feature Drift (PSI) & Model Card</h3>
+              <h3 className="text-sm font-bold text-slate-900">Holdout Drift (PSI) &amp; Model Card</h3>
               <div className="divide-y divide-slate-100 text-xs">
                 {monitoring.psi_drift.map((p: any) => (
                   <div key={p.feature} className="py-2 flex items-center justify-between font-mono">
@@ -475,6 +491,9 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
               <div className="pt-3 border-t border-slate-200 text-xs text-slate-600 space-y-1.5">
                 <div>
                   <strong className="text-slate-900">Algorithm:</strong> {monitoring.model_card.algorithm}
+                </div>
+                <div>
+                  <strong className="text-slate-900">Split:</strong> {monitoring.trained_split}
                 </div>
                 <div>
                   <strong className="text-slate-900">Monotonic Constraints:</strong>{' '}

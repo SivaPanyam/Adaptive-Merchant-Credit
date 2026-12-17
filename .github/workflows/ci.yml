@@ -14,7 +14,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - run: npm run test:acceptance
+      - run: npm run release:gate
       - run: npm run build

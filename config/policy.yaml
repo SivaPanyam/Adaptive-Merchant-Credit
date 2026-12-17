@@ -4,6 +4,7 @@ lender_id: "LND_SURYAFIN_NBFC_01"
 lender_name: "SuryaFin NBFC Ltd."
 grievance_officer: "R. Nair, Grievance Redressal Officer — grievance@suryafin-demo.in · 1800-120-0099"
 cooling_off_hours: 72
+cooling_off_proportionate_interest: true
 bands:
   A:
     pd_max: 0.03
@@ -71,4 +72,14 @@ contact:
   max_per_30d: 3
 fairness:
   max_gap_points: 5
+over_indebtedness:
+  max_draws_per_7d: 3
+  max_repayment_to_income_ratio: 0.30
+leakage:
+  blend_expected_weight: 0.6
+  blend_aa_weight: 0.4
+  retained_threshold_pct: 85
+  moderate_threshold: 32
+  high_threshold: 60
+  stepdown_bps: 200
 dlg_cap_percent: 5

@@ -12,10 +12,11 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import type { SimulatorResult } from '../shared/types.ts';
+import type { SimulatorResult, SimulatorScenario } from '../shared/types.ts';
 import { api } from '../lib/api.ts';
 
 export function SimulatorWorkspace() {
+  const [scenario, setScenario] = useState<SimulatorScenario>('mixed_shock');
   const [shockDepth, setShockDepth] = useState(65);
   const [shockLength, setShockLength] = useState(7);
   const [merchantCount, setMerchantCount] = useState(200);
@@ -29,7 +30,8 @@ export function SimulatorWorkspace() {
     len = shockLength,
     n = merchantCount,
     geo = geoCorrelation,
-    s = seed
+    s = seed,
+    sc = scenario
   ) => {
     setLoading(true);
     try {
@@ -39,6 +41,7 @@ export function SimulatorWorkspace() {
         merchant_count: n,
         geo_correlation: geo / 100,
         seed: s,
+        scenario: sc,
       });
       setResult(res.simulation);
     } finally {
@@ -81,7 +84,25 @@ export function SimulatorWorkspace() {
       </div>
 
       {/* Parameter Sliders */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-5 gap-5">
+      <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-6 gap-4">
+        <div>
+          <div className="flex justify-between text-xs font-semibold text-slate-700 mb-2">
+            <span>Regime Scenario</span>
+          </div>
+          <select
+            value={scenario}
+            onChange={(e) => setScenario(e.target.value as SimulatorScenario)}
+            className="w-full px-2.5 py-2 text-xs font-medium border border-slate-300 rounded-lg bg-white"
+          >
+            <option value="mixed_shock">Mixed Shocks (Default)</option>
+            <option value="idiosyncratic_shock">Idiosyncratic Shocks</option>
+            <option value="monsoon_correlated">Monsoon Geo-Correlated</option>
+            <option value="upi_outage">UPI Rail Outage (3d)</option>
+            <option value="structural_decline">Structural Decline</option>
+            <option value="strategic_leakage">Strategic QR Leakage (Adversarial)</option>
+          </select>
+        </div>
+
         <div>
           <div className="flex justify-between text-xs font-semibold text-slate-700 mb-2">
             <span className="flex items-center gap-1.5">
@@ -152,16 +173,16 @@ export function SimulatorWorkspace() {
           </div>
           <input
             type="range"
-            min={80}
-            max={400}
-            step={40}
+            min={100}
+            max={2000}
+            step={100}
             value={merchantCount}
             onChange={(e) => setMerchantCount(Number(e.target.value))}
             className="w-full accent-[#0B4F6C]"
           />
           <div className="flex justify-between text-[11px] font-mono text-slate-400 mt-1">
-            <span>80</span>
-            <span>400</span>
+            <span>100</span>
+            <span>2000</span>
           </div>
         </div>
 
@@ -209,7 +230,11 @@ export function SimulatorWorkspace() {
                 {result.summary.adaptive_agent_lender_recovery_pct}%
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')} (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')})
+                NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')}{' '}
+                {result.summary.confidence_intervals_95
+                  ? `95% CI [₹${result.summary.confidence_intervals_95.adaptive_agent_npv_inr[0].toLocaleString('en-IN')}, ₹${result.summary.confidence_intervals_95.adaptive_agent_npv_inr[1].toLocaleString('en-IN')}]`
+                  : ''}{' '}
+                (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')})
               </div>
             </div>
 

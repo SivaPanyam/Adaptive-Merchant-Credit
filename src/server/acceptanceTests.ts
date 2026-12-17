@@ -312,7 +312,7 @@ export async function runAllAcceptanceTests(): Promise<{
     });
   }
 
-  // --- R1 & R2: Deterministic trained GBDT scoring + Conformal intervals ---
+  // --- R1 & R2: Deterministic primary scoring + Venn-Abers intervals ---
   {
     const m = store.merchants.get('m_ramesh')!;
     const daily = store.settlements.get('m_ramesh')!;
@@ -323,25 +323,36 @@ export async function runAllAcceptanceTests(): Promise<{
     const allHaveFields = store.decisions.every(
       (d) => typeof d.pd === 'number' && Array.isArray(d.pd_conformal_interval) && d.band && d.reason_codes.length > 0
     );
+    const vaCoverageOk =
+      store.riskModel.holdoutReport.venn_abers_empirical_coverage_pct >= 80 &&
+      store.riskModel.holdoutReport.venn_abers_median_width <= 0.15;
     results.push({
       id: 'R1/R2',
       category: 'Risk & Offers',
-      name: 'Deterministic trained GBDT+PAVA scoring with Conformal intervals & reason codes',
-      passed: detOk && allHaveFields,
-      details: `Ramesh PD=${run1.pd} (80% interval [${run1.pdConformalInterval[0]}, ${run1.pdConformalInterval[1]}], Band ${run1.band}); ${store.decisions.length} decisions verified.`,
+      name: `Deterministic scoring (${store.riskModel.primary_model}) with Venn-Abers intervals & reason codes`,
+      passed: detOk && allHaveFields && vaCoverageOk,
+      details: `Ramesh PD=${run1.pd} (Venn-Abers [${run1.pdConformalInterval[0]}, ${run1.pdConformalInterval[1]}], Band ${run1.band}); holdout coverage=${store.riskModel.holdoutReport.venn_abers_empirical_coverage_pct}%, width=${store.riskModel.holdoutReport.venn_abers_median_width}.`,
     });
   }
 
-  // --- R3: Merchant with < 180 days history declined with short_history ---
+  // --- R3: Merchant with < 180 days history declined with strictly adverse reasons + improvement_tip ---
   {
     const sunitaDec = store.decisions.find((d) => d.merchant_id === 'm_sunita');
-    const passed = Boolean(sunitaDec && sunitaDec.kind === 'decline' && sunitaDec.reason_codes.includes('short_history'));
+    const positiveCodes = new Set(['strong_cashflow', 'consistent_trading', 'loyal_customers', 'growing_sales', 'low_refunds']);
+    const noPositiveReasons = Boolean(sunitaDec && sunitaDec.reason_codes.every((rc) => !positiveCodes.has(rc)));
+    const passed = Boolean(
+      sunitaDec &&
+        sunitaDec.kind === 'decline' &&
+        sunitaDec.reason_codes.includes('short_history') &&
+        noPositiveReasons &&
+        Boolean(sunitaDec.improvement_tip)
+    );
     results.push({
       id: 'R3',
       category: 'Risk & Offers',
-      name: 'Merchant with under 180 days history declined with short_history reason',
+      name: 'Merchant with under 180 days history declined with adverse-only reasons & improvement tip',
       passed,
-      details: `Sunita (135d history) -> kind=${sunitaDec?.kind}, reasons=${sunitaDec?.reason_codes.join(', ')}.`,
+      details: `Sunita (135d history) -> kind=${sunitaDec?.kind}, reasons=${sunitaDec?.reason_codes.join(', ')}, tip=${sunitaDec?.improvement_tip ? 'present' : 'missing'}.`,
     });
   }
 
@@ -357,7 +368,7 @@ export async function runAllAcceptanceTests(): Promise<{
     });
   }
 
-  // --- R5 & R6: Real Out-of-Sample Holdout AUC >= 0.72, ECE < 0.08, Fairness gap <= 5 pts ---
+  // --- R5 & R6: Real Out-of-Sample Holdout AUC >= 0.72, ECE < 0.08, Fairness & EqOpp gap <= 5 pts ---
   {
     const mon = computeModelMonitoring({
       model: store.riskModel,
@@ -369,12 +380,12 @@ export async function runAllAcceptanceTests(): Promise<{
     results.push({
       id: 'R5/R6',
       category: 'Risk & Offers',
-      name: 'Real time-split holdout AUC >= 0.72, ECE < 0.08, fairness gap <= 5 pts',
+      name: 'Real path holdout AUC >= 0.72, ECE < 0.08, fairness/EqOpp gap <= 5 pts',
       passed:
-        mon.metrics.auc_gbdt >= 0.72 &&
+        mon.metrics.auc_primary >= 0.72 &&
         mon.metrics.calibration_error_ece < mon.metrics.calibration_threshold &&
         mon.release_gate_passed,
-      details: `GBDT Holdout AUC=${mon.metrics.auc_gbdt} (LR=${mon.metrics.auc_logistic_baseline}), ECE=${mon.metrics.calibration_error_ece}, Max protected gap=${mon.max_protected_gap_pts} pts.`,
+      details: `Primary(${mon.primary_model}) AUC=${mon.metrics.auc_primary} (GBDT=${mon.metrics.auc_gbdt}, LR=${mon.metrics.auc_logistic_baseline}), ECE=${mon.metrics.calibration_error_ece}, Gap=${mon.max_protected_gap_pts} pts, EqOpp=${mon.equal_opportunity_gap_pts} pts.`,
     });
   }
 

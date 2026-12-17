@@ -1,6 +1,4 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type {
   AuditLogEntry,
   CaseRecord,
@@ -26,6 +24,8 @@ import type {
   TransactionRecord,
 } from '../shared/types.ts';
 import { type Clock, daysBetweenIso, systemClock } from './clock.ts';
+import { type OutboxRecord, SqlitePersistence } from './db.ts';
+import type { MockDisbursalCollectAdapter } from './adapters.ts';
 import {
   buildTransactionGraphIndex,
   evaluateMerchantFraud,
@@ -33,16 +33,16 @@ import {
   IsolationForestDetector,
   type TransactionGraphIndex,
 } from './fraudEngine.ts';
+import { logger } from './logger.ts';
 import { analyzeSettlementLeakage } from './leakageDetector.ts';
 import { computeDailyRepaymentStep } from './ledgerEngine.ts';
 import { applyPolicyLineTransition, loadDefaultPolicyYaml, parsePolicyYaml } from './policyEngine.ts';
 import {
   buildFeatureVector,
-  RISK_MODEL_VERSION,
+  generatePathTrainingCohort,
+  loadOrTrainRiskModelArtifact,
   scoreMerchantRisk,
   type TrainedRiskBundle,
-  type TrainingSample,
-  trainRiskModelBundle,
 } from './riskEngine.ts';
 
 function mulberry32(seed: number) {
@@ -108,14 +108,19 @@ export interface ScopedIdempotencyEntry {
   body: Record<string, unknown>;
 }
 
-const SNAPSHOT_DIR = path.resolve(process.cwd(), '.data');
-const SNAPSHOT_FILE = path.join(SNAPSHOT_DIR, 'store_snapshot.json');
-const SNAPSHOT_SCHEMA_VERSION = 5;
-
 export class AdaptiveCreditStore {
   clock: Clock = systemClock;
+  readonly sqlite: SqlitePersistence;
+  readonly metricsCounters = {
+    compensating_reversals_total: 0,
+    outbox_retried_total: 0,
+    reconciliation_mismatches_total: 0,
+    late_chargebacks_restated_total: 0,
+  };
 
   merchants = new Map<string, Merchant>();
+  phoneToMerchantId = new Map<string, string>();
+  merchantToPhone = new Map<string, string>();
   fairnessAttributes = new Map<string, MerchantFairnessAttributes>();
   settlements = new Map<string, SettlementDaily[]>();
   transactions: TransactionRecord[] = [];
@@ -142,11 +147,17 @@ export class AdaptiveCreditStore {
   isolationForest = new IsolationForestDetector();
   graphIndex!: TransactionGraphIndex;
 
-  constructor(loadSnapshot = true) {
-    if (loadSnapshot && this.tryLoadSnapshot()) {
+  constructor(loadFromSqlite = true, dbPath?: string) {
+    this.sqlite = new SqlitePersistence(dbPath);
+    if (loadFromSqlite && this.tryLoadSnapshot()) {
       return;
     }
     this.seedAll(20261214);
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    const tx = this.sqlite.db.transaction(fn);
+    return tx();
   }
 
   logAudit(entry: Omit<AuditLogEntry, 'id' | 'ts' | 'prev_hash' | 'entry_hash'>): AuditLogEntry {
@@ -249,6 +260,28 @@ export class AdaptiveCreditStore {
    * Restores lines whose holiday_until < todayIso back to 'active' through policyEngine.
    */
   runDailyMaintenanceJobs(todayIso = isoDateOffset(0, this.clock)) {
+    const nowIso = this.clock.now().toISOString();
+    const dueScheduled = this.policyVersions
+      .filter((v) => v.status === 'scheduled' && v.active_from && v.active_from <= nowIso)
+      .sort((a, b) => a.version - b.version);
+    for (const nextVer of dueScheduled) {
+      for (const p of this.policyVersions) {
+        if (p.status === 'active') p.status = 'superseded';
+      }
+      nextVer.status = 'active';
+      this.activePolicy = parsePolicyYaml(nextVer.yaml);
+      this.logAudit({
+        actor_type: 'system',
+        actor_id: 'policy_effective_date_job',
+        action: 'policy.scheduled_activated',
+        entity: 'policy_versions',
+        entity_id: nextVer.id,
+        before_json: null,
+        after_json: { version: nextVer.version, active_from: nextVer.active_from },
+        trace_id: newTraceId(),
+      });
+    }
+
     for (const [merchantId, line] of this.lines.entries()) {
       if (line.status === 'holiday' && line.holiday_until && todayIso > line.holiday_until) {
         const fraudScore = this.fraudFlags.get(merchantId)?.score ?? 0;
@@ -284,7 +317,7 @@ export class AdaptiveCreditStore {
         }
       }
 
-      // Check for draws past due_by with remaining balance
+      // Check for draws past due_by with remaining balance -> escalate stress_event + restructure case
       const overdueDraws = this.draws.filter(
         (d) =>
           d.merchant_id === merchantId &&
@@ -293,6 +326,36 @@ export class AdaptiveCreditStore {
           todayIso > d.due_by
       );
       if (overdueDraws.length > 0) {
+        const hasOpenStress = this.stressEvents.some(
+          (s) => s.merchant_id === merchantId && s.state !== 'resolved'
+        );
+        if (!hasOpenStress) {
+          this.stressEvents.push({
+            id: newId('str'),
+            merchant_id: merchantId,
+            as_of: todayIso,
+            stress_score: Math.max(70, this.activePolicy.stress.high),
+            level: 'high',
+            changepoint_prob: 0.9,
+            regime: 'structural_decline',
+            suppressed_by_closure: false,
+            signals_json: {
+              baseline_wd: 0,
+              latest_ratio: 1,
+              sustained_drop: false,
+              days_below_60pct: 0,
+              trend_drop: false,
+              mean_14d_ratio: 1,
+              util_pressure: true,
+              arrears_flag: true,
+              consecutive_arrears_days: 1,
+              data_completeness: 1,
+            },
+            state: 'open',
+            created_at: this.clock.now().toISOString(),
+          });
+        }
+
         const hasOpen = this.cases.some(
           (c) => c.merchant_id === merchantId && c.kind === 'restructure' && c.status === 'open'
         );
@@ -306,7 +369,7 @@ export class AdaptiveCreditStore {
               overdue_draw_ids: overdueDraws.map((d) => d.id),
               requested_extension_days: 30,
             },
-            rationale: `Draw(s) passed max_tenure due_by date (${overdueDraws[0].due_by}) with remaining balance. Opened review case.`,
+            rationale: `Draw(s) passed max_tenure due_by date (${overdueDraws[0].due_by}) with remaining balance. Opened stress event & restructure case.`,
             status: 'open',
             assigned_to: 'lender_officer_01',
             decided_by: null,
@@ -317,6 +380,388 @@ export class AdaptiveCreditStore {
         }
       }
     }
+  }
+
+  deriveBalanceFromLedger(lineId: string): {
+    principal: number;
+    accruedInterest: number;
+    total: number;
+  } {
+    let principal = 0;
+    let accruedInterest = 0;
+    for (const e of this.ledger.all()) {
+      if (e.line_id !== lineId) continue;
+      if (e.type === 'disburse') {
+        principal += e.principal_component;
+      } else if (e.type === 'interest') {
+        principal += e.principal_component;
+        accruedInterest += e.interest_component;
+      } else if (
+        e.type === 'repayment' ||
+        e.type === 'early_repayment' ||
+        e.type === 'cooling_off_reversal' ||
+        e.type === 'reversal' ||
+        e.type === 'waiver_by_lender'
+      ) {
+        principal -= e.principal_component;
+        accruedInterest -= e.interest_component;
+      }
+    }
+    return {
+      principal: Math.max(0, principal),
+      accruedInterest: Math.max(0, accruedInterest),
+      total: Math.max(0, principal) + Math.max(0, accruedInterest),
+    };
+  }
+
+  reconcileLedgerBalances(): {
+    checked_lines: number;
+    matched: boolean;
+    mismatched_lines: Array<{
+      line_id: string;
+      merchant_id: string;
+      line_total: number;
+      ledger_total: number;
+    }>;
+  } {
+    const mismatches: Array<{
+      line_id: string;
+      merchant_id: string;
+      line_total: number;
+      ledger_total: number;
+    }> = [];
+    for (const line of this.lines.values()) {
+      const derived = this.deriveBalanceFromLedger(line.id);
+      const lineTotal = line.outstanding_principal + line.accrued_interest;
+      if (lineTotal !== derived.total) {
+        mismatches.push({
+          line_id: line.id,
+          merchant_id: line.merchant_id,
+          line_total: lineTotal,
+          ledger_total: derived.total,
+        });
+      }
+    }
+    if (mismatches.length > 0) {
+      this.metricsCounters.reconciliation_mismatches_total += mismatches.length;
+    }
+    return {
+      checked_lines: this.lines.size,
+      matched: mismatches.length === 0,
+      mismatched_lines: mismatches,
+    };
+  }
+
+  processOutboxRetries(adapter: MockDisbursalCollectAdapter, nowIso = this.clock.now().toISOString()): {
+    retried: number;
+    settled: number;
+    still_pending: number;
+  } {
+    const pending = this.sqlite.listOutbox('pending').filter((o) => o.next_retry_at <= nowIso);
+    let retried = 0;
+    let settled = 0;
+    for (const item of pending) {
+      retried += 1;
+      this.metricsCounters.outbox_retried_total += 1;
+      const p = item.payload_json as Record<string, any>;
+      if (item.kind === 'disburse') {
+        const res = adapter.disburseToBorrower({
+          merchant_id: String(p.merchant_id),
+          lender_id: String(p.lender_id),
+          amount_paise: Number(p.amount_paise),
+          borrower_account_masked: String(p.borrower_account_masked),
+          payee_account_masked: String(p.payee_account_masked),
+          ref: item.idempotency_key,
+          idempotency_key: item.idempotency_key,
+          failure_mode: 'normal',
+        });
+        if (res.success && res.outbox_status === 'settled') {
+          settled += 1;
+          this.sqlite.updateOutboxStatus({
+            idempotency_key: item.idempotency_key,
+            status: 'settled',
+            attempts: item.attempts + 1,
+            next_retry_at: nowIso,
+            last_error: null,
+            external_ref: res.utr_mock,
+          });
+        } else {
+          const backoffMs = Math.min(60000, 1000 * 2 ** item.attempts);
+          this.sqlite.updateOutboxStatus({
+            idempotency_key: item.idempotency_key,
+            status: item.attempts + 1 >= 5 ? 'failed' : 'pending',
+            attempts: item.attempts + 1,
+            next_retry_at: new Date(Date.now() + backoffMs).toISOString(),
+            last_error: res.error ?? 'Retry failed',
+            external_ref: null,
+          });
+        }
+      } else {
+        const res = adapter.collectToLender({
+          merchant_id: String(p.merchant_id),
+          lender_id: String(p.lender_id),
+          amount_paise: Number(p.amount_paise),
+          source: item.kind === 'compensating_reversal' ? 'compensating_reversal' : 'upi_collect_early_repay',
+          ref: item.idempotency_key,
+          idempotency_key: item.idempotency_key,
+          failure_mode: 'normal',
+        });
+        if (res.success && res.outbox_status === 'settled') {
+          settled += 1;
+          this.sqlite.updateOutboxStatus({
+            idempotency_key: item.idempotency_key,
+            status: 'settled',
+            attempts: item.attempts + 1,
+            next_retry_at: nowIso,
+            last_error: null,
+            external_ref: res.utr_mock,
+          });
+        }
+      }
+    }
+    return {
+      retried,
+      settled,
+      still_pending: this.sqlite.listOutbox('pending').length,
+    };
+  }
+
+  enqueueCompensatingReversal(params: {
+    merchantId: string;
+    lenderId: string;
+    amountPaise: number;
+    drawId: string;
+    originalUtr: string;
+    reason: string;
+    traceId: string;
+    adapter?: MockDisbursalCollectAdapter;
+  }): OutboxRecord {
+    const nowIso = this.clock.now().toISOString();
+    const idempKey = `comp_rev:${params.drawId}:${params.originalUtr}`;
+    const colRes = params.adapter?.collectToLender({
+      merchant_id: params.merchantId,
+      lender_id: params.lenderId,
+      amount_paise: params.amountPaise,
+      source: 'compensating_reversal',
+      ref: idempKey,
+      idempotency_key: idempKey,
+    });
+    const rec = this.sqlite.enqueueOutbox({
+      id: newId('out'),
+      kind: 'compensating_reversal',
+      entity_id: params.drawId,
+      idempotency_key: idempKey,
+      payload_json: {
+        merchant_id: params.merchantId,
+        lender_id: params.lenderId,
+        amount_paise: params.amountPaise,
+        original_utr: params.originalUtr,
+        reason: params.reason,
+      },
+      status: colRes?.outbox_status === 'settled' ? 'settled' : 'pending',
+      attempts: 1,
+      next_retry_at: nowIso,
+      last_error: colRes?.success ? null : params.reason,
+      external_ref: colRes?.utr_mock ?? null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    this.metricsCounters.compensating_reversals_total += 1;
+    this.logAudit({
+      actor_type: 'system',
+      actor_id: 'ledger_tx_coordinator',
+      action: 'draw.compensating_reversal',
+      entity: 'adapter_outbox',
+      entity_id: rec.id,
+      before_json: { original_utr: params.originalUtr, amount_paise: params.amountPaise },
+      after_json: { outbox_status: rec.status, reason: params.reason },
+      trace_id: params.traceId,
+    });
+    this.saveSnapshot();
+    logger.warn({ trace_id: params.traceId, merchant_id: params.merchantId, outbox_id: rec.id }, 'Compensating reversal recorded after ledger commit failure');
+    return rec;
+  }
+
+  /**
+   * Executes draw commit inside a SQLite transaction after disbursal rail settles.
+   * If persistence / ledger commit throws after rail settlement, rolls back DB state and
+   * enqueues a compensating reversal in adapter_outbox + audit_log.
+   */
+  commitDrawAfterDisbursal(params: {
+    merchantId: string;
+    line: CreditLine;
+    kfs: KFSDocument;
+    consentId: string;
+    amount: number;
+    utrMock: string;
+    borrowerAccountMasked: string;
+    dueBy: string;
+    coolingUntil: string;
+    nowIso: string;
+    valueDate: string;
+    traceId: string;
+    actorId: string;
+    adapter?: MockDisbursalCollectAdapter;
+    simulateLedgerFailure?: boolean;
+  }): { committed: boolean; draw?: DrawRecord; error?: string } {
+    const drawId = newId('drw');
+    const draw: DrawRecord = {
+      id: drawId,
+      line_id: params.line.id,
+      merchant_id: params.merchantId,
+      amount: params.amount,
+      outstanding_principal: params.amount,
+      accrued_interest: 0,
+      kfs_id: params.kfs.id,
+      kfs_body_hash: params.kfs.body_hash,
+      consent_id: params.consentId,
+      apr: params.line.apr,
+      drawn_at: params.nowIso,
+      due_by: params.dueBy,
+      cooling_off_until: params.coolingUntil,
+      destination_account_masked: params.borrowerAccountMasked,
+      status: 'active',
+    };
+
+    const prevPrincipal = params.line.outstanding_principal;
+    const prevAvailable = params.line.available;
+    const prevUpdatedAt = params.line.updated_at;
+    const prevKfsDrawId = params.kfs.draw_id;
+
+    try {
+      this.runInTransaction(() => {
+        params.kfs.draw_id = drawId;
+        this.draws.push(draw);
+        params.line.outstanding_principal += params.amount;
+        params.line.available = Math.max(0, params.line.limit - params.line.outstanding_principal);
+        params.line.updated_at = params.nowIso;
+
+        if (params.simulateLedgerFailure) {
+          throw new Error('SIMULATED_LEDGER_WRITE_FAILURE: Ledger commit aborted after disbursal settlement.');
+        }
+
+        this.appendLedgerUnique({
+          line_id: params.line.id,
+          merchant_id: params.merchantId,
+          draw_id: drawId,
+          type: 'disburse',
+          amount: params.amount,
+          principal_component: params.amount,
+          interest_component: 0,
+          balance_after: params.line.outstanding_principal + params.line.accrued_interest,
+          value_date: params.valueDate,
+          ref: params.utrMock,
+          flow_rail: 'lender_to_borrower_direct',
+          created_at: params.nowIso,
+        });
+
+        this.sqlite.enqueueOutbox({
+          id: newId('out'),
+          kind: 'disburse',
+          entity_id: drawId,
+          idempotency_key: `disb:${drawId}:${params.utrMock}`,
+          payload_json: {
+            merchant_id: params.merchantId,
+            lender_id: params.line.lender_id,
+            amount_paise: params.amount,
+            borrower_account_masked: params.borrowerAccountMasked,
+            payee_account_masked: params.borrowerAccountMasked,
+          },
+          status: 'settled',
+          attempts: 1,
+          next_retry_at: params.nowIso,
+          last_error: null,
+          external_ref: params.utrMock,
+          created_at: params.nowIso,
+          updated_at: params.nowIso,
+        });
+
+        this.logAudit({
+          actor_type: 'user',
+          actor_id: params.actorId,
+          action: 'draw.confirmed',
+          entity: 'draws',
+          entity_id: drawId,
+          before_json: null,
+          after_json: {
+            amount: params.amount,
+            kfs_id: params.kfs.id,
+            consent_id: params.consentId,
+            utr_mock: params.utrMock,
+            cooling_off_until: params.coolingUntil,
+          },
+          trace_id: params.traceId,
+        });
+      });
+
+      this.saveSnapshot();
+      return { committed: true, draw };
+    } catch (err) {
+      // Roll back in-memory mutations symmetrically with SQLite transaction rollback
+      const idx = this.draws.findIndex((d) => d.id === drawId);
+      if (idx >= 0) this.draws.splice(idx, 1);
+      params.kfs.draw_id = prevKfsDrawId;
+      params.line.outstanding_principal = prevPrincipal;
+      params.line.available = prevAvailable;
+      params.line.updated_at = prevUpdatedAt;
+
+      const reason = err instanceof Error ? err.message : 'Ledger commit failed';
+      this.enqueueCompensatingReversal({
+        merchantId: params.merchantId,
+        lenderId: params.line.lender_id,
+        amountPaise: params.amount,
+        drawId,
+        originalUtr: params.utrMock,
+        reason,
+        traceId: params.traceId,
+        adapter: params.adapter,
+      });
+      return { committed: false, error: reason };
+    }
+  }
+
+  processLateChargeback(params: {
+    merchantId: string;
+    date: string;
+    chargebackPaise: number;
+    traceId?: string;
+  }): {
+    restatedRun: RepaymentRun | null;
+    newNetSettlement: number;
+    reversalEntriesAdded: number;
+  } {
+    const traceId = params.traceId ?? newTraceId();
+    const list = this.settlements.get(params.merchantId) ?? [];
+    const targetSett = list.find((s) => s.date === params.date);
+    const prevNet = targetSett?.net_settlement ?? 0;
+    const newNet = Math.max(0, prevNet - params.chargebackPaise);
+    if (targetSett) {
+      targetSett.chargebacks += params.chargebackPaise;
+      targetSett.net_settlement = newNet;
+    }
+
+    const beforeLedgerCount = this.ledger.all().length;
+    const restatedRun = this.applyDailyRepaymentForDate(params.merchantId, params.date, newNet, {
+      allowRestate: true,
+    });
+    const reversalEntriesAdded = this.ledger.all().length - beforeLedgerCount;
+    this.metricsCounters.late_chargebacks_restated_total += 1;
+    this.logAudit({
+      actor_type: 'system',
+      actor_id: 'chargeback_reconciler',
+      action: 'repayment.late_chargeback_restated',
+      entity: 'repayment_runs',
+      entity_id: restatedRun?.id ?? `${params.merchantId}:${params.date}`,
+      before_json: { prev_net_settlement: prevNet },
+      after_json: { chargeback_paise: params.chargebackPaise, new_net_settlement: newNet, ledger_entries_appended: reversalEntriesAdded },
+      trace_id: traceId,
+    });
+    this.saveSnapshot();
+    return {
+      restatedRun,
+      newNetSettlement: newNet,
+      reversalEntriesAdded,
+    };
   }
 
   hasActiveConsent(merchantId: string, type: ConsentRecord['type']): boolean {
@@ -388,12 +833,8 @@ export class AdaptiveCreditStore {
 
   saveSnapshot() {
     try {
-      if (!fs.existsSync(SNAPSHOT_DIR)) {
-        fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
-      }
-      const payload = {
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        saved_at: new Date().toISOString(),
+      this.sqlite.saveStateAtomic({
+        schemaVersion: 7,
         merchants: Array.from(this.merchants.entries()),
         fairnessAttributes: Array.from(this.fairnessAttributes.entries()),
         settlements: Array.from(this.settlements.entries()),
@@ -415,20 +856,16 @@ export class AdaptiveCreditStore {
         auditLog: this.auditLog.all(),
         activePolicy: this.activePolicy,
         riskModel: this.riskModel,
-      };
-      const tmpPath = `${SNAPSHOT_FILE}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf-8');
-      fs.renameSync(tmpPath, SNAPSHOT_FILE);
-    } catch {
-      // Ignore write failures in read-only test harnesses
+      });
+    } catch (err) {
+      logger.error({ err }, 'Failed saving atomic SQLite store state');
     }
   }
 
   private tryLoadSnapshot(): boolean {
     try {
-      if (!fs.existsSync(SNAPSHOT_FILE)) return false;
-      const raw = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf-8'));
-      if (raw?.schema_version !== SNAPSHOT_SCHEMA_VERSION) return false;
+      const raw = this.sqlite.loadState();
+      if (!raw) return false;
 
       this.merchants = new Map(raw.merchants);
       this.fairnessAttributes = new Map(raw.fairnessAttributes);
@@ -467,14 +904,30 @@ export class AdaptiveCreditStore {
         (id) => extractFraudFeatureVector(this.settlements.get(id) ?? [], this.transactions, this.graphIndex, id).vec
       );
       this.isolationForest.fit(fraudVecs);
+      this.rebuildPhoneDirectory();
       return true;
     } catch {
       return false;
     }
   }
 
+  private rebuildPhoneDirectory() {
+    this.phoneToMerchantId.clear();
+    this.merchantToPhone.clear();
+    let idx = 1;
+    for (const m of this.merchants.values()) {
+      const phone = `+9198000${String(idx).padStart(5, '0')}`;
+      this.phoneToMerchantId.set(phone, m.id);
+      this.merchantToPhone.set(m.id, phone);
+      m.phone_masked = `+91••••${phone.slice(-4)}`;
+      idx += 1;
+    }
+  }
+
   seedAll(seed = 20261214) {
     this.merchants.clear();
+    this.phoneToMerchantId.clear();
+    this.merchantToPhone.clear();
     this.fairnessAttributes.clear();
     this.settlements.clear();
     this.transactions = [];
@@ -495,6 +948,7 @@ export class AdaptiveCreditStore {
     this.policyVersions = [];
     this.auditLog.clearForReset();
     this.idempotencyCache.clear();
+    this.sqlite.clearOutboxForReset();
 
     const defaultYaml = loadDefaultPolicyYaml();
     this.activePolicy = parsePolicyYaml(defaultYaml);
@@ -513,10 +967,10 @@ export class AdaptiveCreditStore {
     const rng = mulberry32(seed);
     const today = isoDateOffset(0, this.clock);
 
-    // Generate Historical Labeled Training Cohort (240 synthetic months/snapshots across Months 1..18)
-    // and genuinely train GBDT + PAVA + Split Conformal Intervals + Logistic Baseline!
-    const trainingSamples = this.generateHistoricalTrainingCohort(seed + 77);
-    this.riskModel = trainRiskModelBundle(trainingSamples);
+    // Load persisted settlement-path model artifact (or train on simulated settlement paths + ledger 60+ DPD)
+    this.riskModel = loadOrTrainRiskModelArtifact(() =>
+      generatePathTrainingCohort(seed + 77, this.activePolicy, 520)
+    );
 
     const featuredSpecs: Array<{
       merchant: Merchant;
@@ -843,7 +1297,7 @@ export class AdaptiveCreditStore {
       this.fairnessAttributes.set(mId, {
         merchant_id: mId,
         region: loc.region,
-        synthetic_gender: cursor % 2 === 0 ? 'F' : 'M',
+        synthetic_gender: (cursor + Math.floor(cursor / 4)) % 2 === 0 ? 'F' : 'M',
         business_type: picked.business_type,
       });
 
@@ -889,6 +1343,9 @@ export class AdaptiveCreditStore {
       });
     }
 
+    // Build server-side synthetic phone -> merchant_id directory for OTP auth
+    this.rebuildPhoneDirectory();
+
     // Build real Union-Find Transaction Graph & fit Isolation Forest across ALL merchants' real transaction vectors!
     this.graphIndex = buildTransactionGraphIndex(this.transactions);
     const fraudFeatureVecs = Array.from(this.merchants.keys()).map(
@@ -925,70 +1382,6 @@ export class AdaptiveCreditStore {
     });
 
     this.saveSnapshot();
-  }
-
-  private generateHistoricalTrainingCohort(seed: number): TrainingSample[] {
-    const rng = mulberry32(seed);
-    const samples: TrainingSample[] = [];
-    for (let i = 0; i < 480; i++) {
-      const totalMonths = Math.floor((i / 480) * 18); // 0..17 strictly chronological
-      const year = 2025 + Math.floor(totalMonths / 12);
-      const month = (totalMonths % 12) + 1;
-      const day = 1 + (i % 27);
-      const asOf = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-      const meanNet = Math.round(180000 + rng() * 920000);
-      const medNet = Math.round(meanNet * (0.85 + rng() * 0.25));
-      const refundRate = rng() < 0.25 ? 0.08 + rng() * 0.14 : 0.005 + rng() * 0.035;
-      const cv = 0.1 + rng() * 0.44;
-      const repeat = 0.18 + rng() * 0.68;
-      const activeRatio = 0.58 + rng() * 0.40;
-      const tenure = Math.round(120 + rng() * 420);
-      const pastArrears = rng() < 0.26 ? Math.floor(1 + rng() * 9) : 0;
-      const drawdown = Math.min(0.92, Math.max(0.05, cv * (0.8 + rng() * 0.7)));
-      const trend = (rng() - 0.5) * 0.42;
-
-      const latentRisk =
-        -1.25 +
-        (refundRate > 0.07 ? 1.85 : refundRate * 8) +
-        (cv - 0.22) * 3.6 +
-        pastArrears * 0.46 +
-        drawdown * 1.5 -
-        repeat * 2.05 -
-        activeRatio * 1.65 -
-        (tenure / 365) * 0.45 -
-        (medNet / 1000000) * 0.55 -
-        trend * 0.9 +
-        (rng() - 0.5) * 0.25;
-      const pDefault = 1 / (1 + Math.exp(-latentRisk));
-      const label: 0 | 1 = rng() < pDefault ? 1 : 0;
-
-      samples.push({
-        merchant_id: `hist_${i}`,
-        as_of: asOf,
-        label_dpd60: label,
-        features: {
-          mean_daily_net_30d: meanNet,
-          median_daily_net_90d: medNet,
-          trend_slope_60d: Number(trend.toFixed(3)),
-          active_days_ratio_90d: Number(activeRatio.toFixed(3)),
-          cv_daily_settlement: Number(cv.toFixed(3)),
-          weekday_pattern_strength: Number((0.08 + rng() * 0.28).toFixed(3)),
-          max_drawdown_week: Number(drawdown.toFixed(3)),
-          mean_ticket_size: Math.round(8000 + rng() * 35000),
-          unique_payers_90d: Math.round(400 + rng() * 2500),
-          repeat_payer_share: Number(repeat.toFixed(3)),
-          top5_payer_hhi: Number((0.08 + rng() * 0.22).toFixed(3)),
-          refund_rate_60d: Number(refundRate.toFixed(4)),
-          chargeback_rate_60d: Number((rng() * 0.01).toFixed(4)),
-          tenure_days: tenure,
-          active_trading_days: Math.round(tenure * activeRatio),
-          seasonality_factor: Number((0.88 + rng() * 0.24).toFixed(3)),
-          past_arrears_days: pastArrears,
-          utilisation_ratio: Number((0.2 + rng() * 0.65).toFixed(3)),
-        },
-      });
-    }
-    return samples;
   }
 
   private generateSettlementAndTxns(params: {
@@ -1222,10 +1615,11 @@ export class AdaptiveCreditStore {
       tier_cap: risk.limitCalc.tierCap,
       limit: risk.limitCalc.finalLimit,
       reason_codes: risk.reasonCodes,
+      improvement_tip: risk.improvementTip,
       shap_json: risk.shap,
       fraud_score: fraud.score,
       policy_version: this.activePolicy.version,
-      model_version: RISK_MODEL_VERSION,
+      model_version: this.riskModel.version,
       created_at: this.clock.now().toISOString(),
       trace_id: traceId,
     };
@@ -1250,10 +1644,18 @@ export class AdaptiveCreditStore {
       closedDays: closedList,
       aaMonthlyBankInflowPaise: null,
       hasActiveLineBalance: (existingLine?.outstanding_principal ?? 0) > 0,
+      fraudScore: fraud.score,
+      policy: this.activePolicy,
     });
-    const stepdownBps = risk.limitCalc.eligible && leakage.rate_stepdown_eligible && merchant.completed_draw_cycles >= 2 ? 200 : 0;
+    const stepdownBps =
+      risk.limitCalc.eligible && leakage.rate_stepdown_eligible && merchant.completed_draw_cycles >= 2
+        ? leakage.rate_stepdown_bps
+        : 0;
     const effectiveApr = Math.max(0, Number((bandCfg.apr - stepdownBps / 10000).toFixed(4)));
 
+    const hasActiveBalanceToGrandfather = Boolean(
+      existingLine && (existingLine.outstanding_principal > 0 || existingLine.accrued_interest > 0)
+    );
     const prevPrincipal = existingLine?.outstanding_principal ?? 0;
     const prevInterest = existingLine?.accrued_interest ?? 0;
     const prevArrears = existingLine?.arrears ?? 0;
@@ -1270,9 +1672,9 @@ export class AdaptiveCreditStore {
       accrued_interest: prevInterest,
       arrears: prevArrears,
       band: risk.band,
-      share_rate: bandCfg.share,
-      apr: effectiveApr,
-      rate_stepdown_bps: stepdownBps,
+      share_rate: hasActiveBalanceToGrandfather ? existingLine!.share_rate : bandCfg.share,
+      apr: hasActiveBalanceToGrandfather ? existingLine!.apr : effectiveApr,
+      rate_stepdown_bps: hasActiveBalanceToGrandfather ? existingLine!.rate_stepdown_bps : stepdownBps,
       max_tenure_days: existingLine?.max_tenure_days ?? this.activePolicy.repayment.max_tenure_days,
       status: lineStatus,
       holiday_until: existingLine?.holiday_until ?? null,
@@ -1280,6 +1682,9 @@ export class AdaptiveCreditStore {
       restructured_once: existingLine?.restructured_once ?? false,
       opened_at: existingLine?.opened_at ?? isoDateOffset(90, this.clock),
       updated_at: this.clock.now().toISOString(),
+      policy_version: hasActiveBalanceToGrandfather
+        ? (existingLine!.policy_version ?? this.activePolicy.version)
+        : this.activePolicy.version,
     };
     this.lines.set(merchantId, line);
 

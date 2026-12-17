@@ -46,6 +46,32 @@ export const BANNED_PHRASES: Record<LanguageCode, string[]> = {
   ],
 };
 
+export const REGULATED_OPT_OUT_CLAUSES: Record<LanguageCode, readonly string[]> = {
+  en: ['you can stop these messages anytime', 'stop these messages anytime', 'stop messages anytime'],
+  hi: ['आप ये संदेश कभी भी बंद कर सकते हैं', 'ये संदेश कभी भी बंद कर सकते हैं', 'संदेश कभी भी बंद कर सकते हैं', 'संदेश कभी भी बंद करें'],
+  te: ['మీరు ఈ సందేశాలను ఎప్పుడైనా ఆపవచ్చు', 'ఈ సందేశాలను ఎప్పుడైనా ఆపవచ్చు', 'సందేశాలను ఎప్పుడైనా ఆపవచ్చు', 'సందేశాలు ఎప్పుడైనా ఆపవచ్చు'],
+};
+
+export const REGULATED_GRIEVANCE_MARKERS = [
+  'help: ',
+  'मदद: ',
+  'సహాయం: ',
+  '1800-120-0099',
+  'grievance@suryafin-demo.in',
+] as const;
+
+export const ALLOWED_MESSAGE_TEMPLATES = [
+  'stress_checkin',
+  'holiday_offer',
+  'holiday_confirmed',
+  'repayment_reminder_soft',
+  'limit_change_notice',
+  'decline_with_reasons',
+  'kfs_ready',
+  'agent_outbound',
+  'chat_reply',
+] as const;
+
 export interface ReasonCodeTranslation {
   text: string;
   improve: string;

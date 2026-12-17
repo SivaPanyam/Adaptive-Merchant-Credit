@@ -11,16 +11,33 @@ const PositiveIntPaise = z
 
 export const AuthSessionSchema = z
   .object({
-    role: z.enum([
-      'merchant',
-      'lender_officer',
-      'lender_checker',
-      'ops_analyst',
-      'compliance_reader',
-      'admin',
-    ]),
     actor_id: z.string().min(2).max(64).regex(/^[a-zA-Z0-9_-]+$/),
-    merchant_id: z.string().min(2).max(64).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+    password: z.string().min(4).max(128).optional(),
+    mock_sso_id: z.string().min(3).max(128).optional(),
+  })
+  .strict()
+  .refine((d) => Boolean(d.password || d.mock_sso_id), {
+    message: 'password or mock_sso_id is required',
+  });
+
+export const OtpRequestSchema = z
+  .object({
+    phone: z.string().regex(/^\+?[0-9]{10,15}$/, 'Valid E.164 phone number required'),
+  })
+  .strict();
+
+export const OtpVerifySchema = z
+  .object({
+    phone: z.string().regex(/^\+?[0-9]{10,15}$/),
+    otp: z.string().regex(/^\d{6}$/, '6-digit numeric OTP required'),
+    challenge_id: z.string().min(4).max(64).optional(),
+  })
+  .strict();
+
+export const SupportImpersonateSchema = z
+  .object({
+    merchant_id: z.string().min(2).max(64).regex(/^[a-zA-Z0-9_-]+$/),
+    reason: z.string().min(10, 'Support reason must be at least 10 characters').max(300),
   })
   .strict();
 
@@ -44,8 +61,13 @@ export const DrawPreviewSchema = z
 
 export const KfsScrollSchema = z
   .object({
-    body_hash: z.string().min(8).max(128).optional(),
-    scroll_duration_ms: z.number().int().min(0).max(3600000).optional(),
+    body_hash: z.string().min(8, 'KFS body_hash is required').max(128),
+    scroll_duration_ms: z
+      .number()
+      .int()
+      .min(1500, 'Minimum KFS review dwell time is 1500ms')
+      .max(3600000)
+      .optional(),
   })
   .strict();
 
@@ -55,7 +77,6 @@ export const ConfirmDrawSchema = z
     amount: PositiveIntPaise,
     kfs_id: z.string().min(4).max(64),
     consent_id: z.string().min(4).max(64),
-    payee_account_masked: z.string().min(4).max(32).optional(),
   })
   .strict();
 
@@ -101,6 +122,14 @@ export const PolicyProposeSchema = z
   .object({
     yaml: z.string().min(20).max(16000),
     change_summary: z.string().min(3).max(300),
+    active_from: z.string().datetime().optional(),
+  })
+  .strict();
+
+export const PolicyRollbackSchema = z
+  .object({
+    reason: z.string().min(5, 'Rollback reason must be at least 5 characters').max(300),
+    active_from: z.string().datetime().optional(),
   })
   .strict();
 
@@ -108,9 +137,22 @@ export const SimulateSchema = z
   .object({
     shock_depth_pct: z.number().min(40).max(80).default(65),
     shock_length_days: z.number().int().min(3).max(14).default(7),
-    merchant_count: z.number().int().min(40).max(500).default(200),
+    merchant_count: z.number().int().min(40).max(2000).default(200),
     geo_correlation: z.number().min(0).max(1).default(0.35),
     seed: z.number().int().min(1).max(99999999).default(42),
+    scenario: z
+      .enum([
+        'mixed_shock',
+        'idiosyncratic_shock',
+        'monsoon_correlated',
+        'structural_decline',
+        'upi_outage',
+        'strategic_leakage',
+      ])
+      .default('mixed_shock'),
+    buffer_days: z.number().min(0.5).max(7).optional(),
+    operating_cost_ratio: z.number().min(0.45).max(0.9).optional(),
+    short_pay_fraction: z.number().min(0).max(0.6).optional(),
   })
   .strict();
 
@@ -122,6 +164,7 @@ export const PolicyConfigZodSchema = z
     lender_name: z.string().min(3).max(120),
     grievance_officer: z.string().min(5).max(200),
     cooling_off_hours: z.number().int().min(24).max(168),
+    cooling_off_proportionate_interest: z.boolean().default(true),
     bands: z.object({
       A: z.object({ pd_max: z.number().gt(0).lt(0.5), cover_days: z.number().int().min(1).max(30), share: z.number().gt(0).lte(0.35), apr: z.number().gte(0.05).lte(0.45), action: z.string() }),
       B: z.object({ pd_max: z.number().gt(0).lt(0.5), cover_days: z.number().int().min(1).max(30), share: z.number().gt(0).lte(0.35), apr: z.number().gte(0.05).lte(0.45), action: z.string() }),
@@ -174,9 +217,72 @@ export const PolicyConfigZodSchema = z
     fairness: z.object({
       max_gap_points: z.number().min(1).max(10),
     }),
+    over_indebtedness: z
+      .object({
+        max_draws_per_7d: z.number().int().min(1).max(10).default(3),
+        max_repayment_to_income_ratio: z.number().min(0.1).max(0.5).default(0.3),
+      })
+      .optional(),
+    leakage: z
+      .object({
+        blend_expected_weight: z.number().min(0.1).max(0.9).default(0.6),
+        blend_aa_weight: z.number().min(0.1).max(0.9).default(0.4),
+        retained_threshold_pct: z.number().min(60).max(98).default(85),
+        moderate_threshold: z.number().int().min(15).max(55).default(32),
+        high_threshold: z.number().int().min(40).max(90).default(60),
+        stepdown_bps: z.number().int().min(50).max(500).default(200),
+      })
+      .refine((l) => Math.abs(l.blend_expected_weight + l.blend_aa_weight - 1) < 0.01, {
+        message: 'leakage blend weights must sum to 1.0',
+      })
+      .optional(),
     dlg_cap_percent: z.number().min(1).max(15),
   })
   .strict()
   .refine((p) => p.fraud.freeze_threshold > p.fraud.cap_threshold, {
     message: 'fraud.freeze_threshold must exceed fraud.cap_threshold',
+  })
+  .refine(
+    (p) =>
+      p.bands.A.pd_max < p.bands.B.pd_max &&
+      p.bands.B.pd_max < p.bands.C.pd_max &&
+      p.bands.C.pd_max < p.bands.D.pd_max &&
+      p.bands.D.pd_max < p.bands.E.pd_max,
+    {
+      message: 'bands pd_max thresholds must be strictly increasing A < B < C < D < E',
+    }
+  )
+  .refine(
+    (p) =>
+      p.bands.A.cover_days >= p.bands.B.cover_days &&
+      p.bands.B.cover_days >= p.bands.C.cover_days &&
+      p.bands.C.cover_days >= p.bands.D.cover_days &&
+      p.bands.D.cover_days >= p.bands.E.cover_days,
+    {
+      message: 'bands cover_days must be non-increasing A >= B >= C >= D >= E',
+    }
+  )
+  .refine(
+    (p) =>
+      p.bands.A.share <= p.bands.B.share &&
+      p.bands.B.share <= p.bands.C.share &&
+      p.bands.C.share <= p.bands.D.share,
+    {
+      message: 'bands share must be non-decreasing A <= B <= C <= D',
+    }
+  )
+  .refine(
+    (p) =>
+      p.bands.A.apr <= p.bands.B.apr &&
+      p.bands.B.apr <= p.bands.C.apr &&
+      p.bands.C.apr <= p.bands.D.apr,
+    {
+      message: 'bands apr must be non-decreasing A <= B <= C <= D',
+    }
+  )
+  .refine((p) => p.limits.tier1_cap < p.limits.tier2_cap && p.limits.tier2_cap <= p.limits.max_cap, {
+    message: 'limits must satisfy tier1_cap < tier2_cap <= max_cap',
+  })
+  .refine((p) => p.stress.watch < p.stress.high && p.stress.high < p.stress.critical, {
+    message: 'stress thresholds must satisfy watch < high < critical',
   });

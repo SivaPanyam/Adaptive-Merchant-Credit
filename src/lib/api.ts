@@ -9,15 +9,70 @@ let activePrincipal: { role: UserRole; actor_id: string; merchant_id?: string } 
 };
 let pendingAuthPromise: Promise<string> | null = null;
 
+let authConfigCache: {
+  demo_mode: boolean;
+  staff_directory: Array<{ actor_id: string; name: string; role: Exclude<UserRole, 'merchant'>; mock_sso_id: string }>;
+  merchant_directory: Array<{ merchant_id: string; shop_name: string; phone: string }>;
+} | null = null;
+
+async function getAuthConfig() {
+  if (authConfigCache) return authConfigCache;
+  const res = await fetch('/v1/auth/config');
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Failed to load auth config');
+  authConfigCache = data;
+  return data as NonNullable<typeof authConfigCache>;
+}
+
 async function issueSession(role: UserRole, actor_id: string, merchant_id?: string): Promise<string> {
+  const cfg = await getAuthConfig();
+  if (!cfg.demo_mode) {
+    throw new Error('Demo role switching is disabled when DEMO_MODE is off. Please sign in with credentials.');
+  }
+
+  if (role === 'merchant') {
+    const targetId = merchant_id || actor_id;
+    const entry = cfg.merchant_directory.find((m) => m.merchant_id === targetId) ?? cfg.merchant_directory[0];
+    if (!entry?.phone) {
+      throw new Error(`No registered phone found for merchant '${targetId}'.`);
+    }
+    const reqRes = await fetch('/v1/auth/otp/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: entry.phone }),
+    });
+    const reqData = await reqRes.json();
+    if (!reqRes.ok || !reqData.demo_otp) {
+      throw new Error(reqData.error || 'Unable to request merchant OTP');
+    }
+    const verRes = await fetch('/v1/auth/otp/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: entry.phone,
+        otp: reqData.demo_otp,
+        challenge_id: reqData.challenge_id,
+      }),
+    });
+    const verData = await verRes.json();
+    if (!verRes.ok) throw new Error(verData.error || 'OTP verification failed');
+    sessionToken = verData.token;
+    activePrincipal = verData.principal;
+    return sessionToken!;
+  }
+
+  const staff = cfg.staff_directory.find((s) => s.actor_id === actor_id) ?? cfg.staff_directory.find((s) => s.role === role);
+  if (!staff) {
+    throw new Error(`Staff actor '${actor_id}' not found in server directory.`);
+  }
   const res = await fetch('/v1/auth/session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role, actor_id, ...(merchant_id ? { merchant_id } : {}) }),
+    body: JSON.stringify({ actor_id: staff.actor_id, mock_sso_id: staff.mock_sso_id }),
   });
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.error || 'Failed to establish session');
+    throw new Error(data.error || 'Failed to establish staff session');
   }
   sessionToken = data.token;
   activePrincipal = data.principal;
@@ -56,10 +111,28 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthConfig,
   switchSession: async (role: UserRole, actorId: string, merchantId?: string) => {
     const token = await issueSession(role, actorId, merchantId);
     return { token, principal: activePrincipal };
   },
+  loginStaffWithPassword: async (actorId: string, password: string) => {
+    const res = await fetch('/v1/auth/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actor_id: actorId, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Staff login failed');
+    sessionToken = data.token;
+    activePrincipal = data.principal;
+    return data;
+  },
+  impersonateMerchant: (merchantId: string, reason: string) =>
+    request<any>('/v1/support/impersonate', {
+      method: 'POST',
+      body: JSON.stringify({ merchant_id: merchantId, reason }),
+    }),
 
   getPrincipal: () => activePrincipal,
 
@@ -93,10 +166,13 @@ export const api = {
   previewDraw: (payload: { merchant_id: string; amount: number; language: LanguageCode }) =>
     request<any>('/v1/draws:preview', { method: 'POST', body: JSON.stringify(payload) }),
 
-  acknowledgeKfsScroll: (kfsId: string, bodyHash?: string) =>
+  acknowledgeKfsScroll: (kfsId: string, bodyHash: string, scrollDurationMs?: number) =>
     request<any>(`/v1/kfs/${kfsId}/acknowledge-scroll`, {
       method: 'POST',
-      body: JSON.stringify(bodyHash ? { body_hash: bodyHash } : {}),
+      body: JSON.stringify({
+        body_hash: bodyHash,
+        ...(typeof scrollDurationMs === 'number' ? { scroll_duration_ms: Math.round(scrollDurationMs) } : {}),
+      }),
     }),
 
   confirmDraw: (payload: {
@@ -149,10 +225,17 @@ export const api = {
 
   getFraudGraph: (merchantId: string) => request<any>(`/v1/fraud/graph/${merchantId}`),
   getPolicy: () => request<any>('/v1/policy'),
-  proposePolicy: (yaml: string, change_summary: string) =>
+  getPolicyDiff: (fromVer: number, toVer: number) =>
+    request<any>(`/v1/policy/diff?from=${fromVer}&to=${toVer}`),
+  proposePolicy: (yaml: string, change_summary: string, active_from?: string) =>
     request<any>('/v1/policy/propose', {
       method: 'POST',
-      body: JSON.stringify({ yaml, change_summary }),
+      body: JSON.stringify({ yaml, change_summary, ...(active_from ? { active_from } : {}) }),
+    }),
+  rollbackPolicy: (version: number, reason: string) =>
+    request<any>(`/v1/policy/${version}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
     }),
   approvePolicy: (version: number) =>
     request<any>(`/v1/policy/${version}/approve`, {
