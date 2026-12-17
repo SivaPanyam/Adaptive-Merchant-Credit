@@ -13,12 +13,13 @@ function mulberry32(seed: number) {
 }
 
 /**
- * Section 15.2 & 15.3 Credit Behaviour Simulator:
- * Runs identical synthetic merchant sales paths (including a shock week) under:
- *   1. Fixed daily instalment (baseline term loan)
- *   2. Adaptive repayment (Section 4.5)
- *   3. Adaptive repayment + Stress-Watch Agent (Section 4.6 + 4.7 auto-holiday)
+ * Unified Default Definition across ALL 3 simulation arms:
+ * Default occurs if a merchant has >= 5 consecutive missed/shortfall days
+ * OR >= 10 cumulative shortfall days while carrying an unpaid balance.
  */
+const UNIFIED_CONSEC_DEFAULT = 5;
+const UNIFIED_CUMUL_DEFAULT = 10;
+
 export function runCreditBehaviourSimulation(
   params: SimulatorParams,
   policy: PolicyConfig
@@ -29,6 +30,8 @@ export function runCreditBehaviourSimulation(
   const shockStartDay = 21;
   const shockLen = Math.max(3, Math.min(14, params.shock_length_days));
   const shockDepth = Math.max(40, Math.min(80, params.shock_depth_pct)) / 100;
+  const geoCorrelation = Math.max(0, Math.min(1, params.geo_correlation ?? 0.35));
+  const discountDaily = 0.12 / 365; // 12% p.a. lender cost of funds for NPV
 
   const fixedCurrentByDay = new Array(horizonDays).fill(0);
   const adaptCurrentByDay = new Array(horizonDays).fill(0);
@@ -42,17 +45,25 @@ export function runCreditBehaviourSimulation(
   let adaptDefaults = 0;
   let agentDefaults = 0;
 
+  let fixedCures = 0;
+  let adaptCures = 0;
+  let agentCures = 0;
+  let shockedTotal = 0;
+
   let fixedDisbursed = 0;
   let fixedCollected = 0;
   let fixedInterest = 0;
+  let fixedNpvSum = 0;
 
   let adaptDisbursed = 0;
   let adaptCollected = 0;
   let adaptInterest = 0;
+  let adaptNpvSum = 0;
 
   let agentDisbursed = 0;
   let agentCollected = 0;
   let agentInterest = 0;
+  let agentNpvSum = 0;
 
   const wcBuckets = [
     { label: '< 5 days', min: -999, max: 5, fixed: 0, adaptive: 0 },
@@ -66,19 +77,30 @@ export function runCreditBehaviourSimulation(
   let trueStressAlerts = 0;
   let totalStressAlerts = 0;
 
+  // Regional systemic shock draws across 4 clusters to model correlated tail risk
+  const regionShockProbs = [0, 1, 2, 3].map(() => {
+    const baseHit = 0.72;
+    return rng() < geoCorrelation ? Math.min(0.98, baseHit + 0.24) : Math.max(0.35, baseHit - 0.12);
+  });
+
+  // Track cluster losses for P95 correlated tail calculation
+  const clusterLossRates: number[] = [];
+  const clusterDisb = [0, 0, 0, 0];
+  const clusterColl = [0, 0, 0, 0];
+
   for (let m = 0; m < N; m++) {
-    const baseDaily = Math.round((2500 + rng() * 5500) * 100); // ₹2,500 - ₹8,000/day in paise
-    const volatility = 0.22 + rng() * 0.26;
+    const clusterIdx = m % 4;
+    const baseDaily = Math.round((2500 + rng() * 5500) * 100);
+    const volatility = 0.22 + rng() * 0.24;
     const bandShare = 0.15;
     const apr = 0.24;
-    const principalStart = Math.round(baseDaily * (8 + rng() * 5)); // 8-13 cover days draw
-    // Fixed term loan: rigid daily deduction sized to clear in 45 days regardless of slow days
+    const principalStart = Math.round(baseDaily * (8 + rng() * 5));
     const fixedDailyInstalment = Math.ceil((principalStart * (1 + (apr * 45) / 365)) / 45);
 
-    // Pre-generate identical 90-day sales path for fair comparison
     const salesPath: number[] = [];
-    const merchantHitByShock = rng() < 0.78;
+    const merchantHitByShock = rng() < regionShockProbs[clusterIdx];
     const structuralDecline = rng() < 0.14;
+    if (merchantHitByShock) shockedTotal += 1;
 
     for (let d = 0; d < horizonDays; d++) {
       const wdFactor = d % 7 === 0 ? 0.65 : d % 7 === 6 ? 1.18 : 1.0;
@@ -94,19 +116,20 @@ export function runCreditBehaviourSimulation(
       salesPath.push(net);
     }
 
-    // --- 1. Fixed Daily Instalment Simulation ---
+    // --- 1. Fixed Daily Instalment ---
     let fPrin = principalStart;
     let fInt = 0;
     let fArrearsDays = 0;
     let fConsecMissed = 0;
     let fDefaulted = false;
-    // Realistic kirana working capital buffer: ~2.5 days of baseline sales; restock/opex = 72% of baseline
+    let fEverShort = false;
     let fWorkingCap = Math.round(baseDaily * 2.5);
     let fDefaultDay = -1;
+    let fNpv = -principalStart;
     fixedDisbursed += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
-      if (fPrin + fInt > 0) {
+      if (fPrin + fInt > 0 && !fDefaulted) {
         const dailyInt = Math.round((fPrin * apr) / 365);
         fInt += dailyInt;
         const net = salesPath[d];
@@ -121,10 +144,11 @@ export function runCreditBehaviourSimulation(
           fPrin -= prinPay;
           fixedCollected += due;
           fixedInterest += intPay;
+          fNpv += due / Math.pow(1 + discountDaily, d + 1);
           fWorkingCap = Math.min(baseDaily * 35, cashAvail - due);
           fConsecMissed = 0;
         } else {
-          // Short or missed fixed daily instalment
+          fEverShort = true;
           const paid = Math.max(0, Math.min(due, Math.round(net * 0.25)));
           const intPay = Math.min(paid, fInt);
           const prinPay = Math.min(paid - intPay, fPrin);
@@ -132,12 +156,13 @@ export function runCreditBehaviourSimulation(
           fPrin -= prinPay;
           fixedCollected += paid;
           fixedInterest += intPay;
+          fNpv += paid / Math.pow(1 + discountDaily, d + 1);
           fWorkingCap = Math.max(0, cashAvail - paid);
           fArrearsDays += 1;
           fConsecMissed += 1;
         }
 
-        if (!fDefaulted && (fConsecMissed >= 4 || fArrearsDays >= 8)) {
+        if (fConsecMissed >= UNIFIED_CONSEC_DEFAULT || fArrearsDays >= UNIFIED_CUMUL_DEFAULT) {
           fDefaulted = true;
           fDefaultDay = d;
         }
@@ -146,6 +171,9 @@ export function runCreditBehaviourSimulation(
     }
     fixedMissedTotal += fArrearsDays;
     if (fDefaulted) fixedDefaults += 1;
+    if (merchantHitByShock && fEverShort && !fDefaulted) fixedCures += 1;
+    fixedNpvSum += fNpv;
+
     const fWcDays = fWorkingCap / Math.max(1, baseDaily);
     const fBucket = wcBuckets.find((b) => fWcDays >= b.min && fWcDays < b.max) ?? wcBuckets[wcBuckets.length - 1];
     fBucket.fixed += 1;
@@ -157,20 +185,23 @@ export function runCreditBehaviourSimulation(
     let aMissed = 0;
     let aConsecArrears = 0;
     let aDefaulted = false;
+    let aEverShort = false;
     let aWorkingCap = Math.round(baseDaily * 2.5);
+    let aNpv = -principalStart;
     adaptDisbursed += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
-      if (aPrin + aInt > 0) {
+      if (aPrin + aInt > 0 && !aDefaulted) {
         const net = salesPath[d];
         const operatingCost = Math.round(baseDaily * 0.72);
+        const daysRemaining = Math.max(1, policy.repayment.max_tenure_days - d);
         const step = computeDailyRepaymentStep({
           outstandingPrincipal: aPrin,
           accruedInterest: aInt,
           arrears: aArrears,
           apr,
           bandShare,
-          maxTenureDays: policy.repayment.max_tenure_days,
+          daysRemaining,
           lineStatus: 'active',
           netSettlement: net,
           policy,
@@ -180,15 +211,17 @@ export function runCreditBehaviourSimulation(
         aArrears = step.newArrears;
         adaptCollected += step.collected;
         adaptInterest += step.interestPaid;
+        aNpv += step.collected / Math.pow(1 + discountDaily, d + 1);
         aWorkingCap = Math.min(baseDaily * 35, Math.max(0, aWorkingCap + net - operatingCost - step.collected));
 
-        if (step.shortfallToArrears > 0 || (aWorkingCap === 0 && step.collected > net * 0.4)) {
+        if (step.shortfallToArrears > 0) {
+          aEverShort = true;
           aMissed += 1;
           aConsecArrears += 1;
         } else {
           aConsecArrears = 0;
         }
-        if (!aDefaulted && (aConsecArrears >= 8 || aMissed >= 14)) {
+        if (aConsecArrears >= UNIFIED_CONSEC_DEFAULT || aMissed >= UNIFIED_CUMUL_DEFAULT) {
           aDefaulted = true;
         }
       }
@@ -196,6 +229,9 @@ export function runCreditBehaviourSimulation(
     }
     adaptMissedTotal += aMissed;
     if (aDefaulted) adaptDefaults += 1;
+    if (merchantHitByShock && !aDefaulted && (aEverShort || !fDefaulted)) adaptCures += 1;
+    adaptNpvSum += aNpv;
+
     const aWcDays = aWorkingCap / Math.max(1, baseDaily);
     const aBucket = wcBuckets.find((b) => aWcDays >= b.min && aWcDays < b.max) ?? wcBuckets[wcBuckets.length - 1];
     aBucket.adaptive += 1;
@@ -210,11 +246,13 @@ export function runCreditBehaviourSimulation(
     let gHolidayLeft = 0;
     let gHolidayUsed = 0;
     let alertDay = -1;
+    let gNpv = -principalStart;
     agentDisbursed += principalStart;
+    clusterDisb[clusterIdx] += principalStart;
+    let gAgentColl = 0;
 
     for (let d = 0; d < horizonDays; d++) {
-      // Detect sustained drop -> Stress-Watch Agent triggers 5-day auto-holiday
-      if (d >= 7 && alertDay === -1 && gPrin + gInt > 0) {
+      if (d >= 7 && alertDay === -1 && gPrin + gInt > 0 && !gDefaulted) {
         const last7 = salesPath.slice(d - 6, d + 1);
         const lowCount = last7.filter((v) => v < baseDaily * 0.6).length;
         if (lowCount >= 4) {
@@ -233,17 +271,18 @@ export function runCreditBehaviourSimulation(
         }
       }
 
-      if (gPrin + gInt > 0) {
+      if (gPrin + gInt > 0 && !gDefaulted) {
         const inHoliday = gHolidayLeft > 0;
         if (inHoliday) gHolidayLeft -= 1;
 
+        const daysRemaining = Math.max(1, policy.repayment.max_tenure_days - d);
         const step = computeDailyRepaymentStep({
           outstandingPrincipal: gPrin,
           accruedInterest: gInt,
           arrears: gArrears,
           apr,
           bandShare,
-          maxTenureDays: policy.repayment.max_tenure_days,
+          daysRemaining,
           lineStatus: inHoliday ? 'holiday' : 'active',
           netSettlement: salesPath[d],
           policy,
@@ -252,7 +291,9 @@ export function runCreditBehaviourSimulation(
         gInt = step.newAccruedInterest;
         gArrears = step.newArrears;
         agentCollected += step.collected;
+        gAgentColl += step.collected;
         agentInterest += step.interestPaid;
+        gNpv += step.collected / Math.pow(1 + discountDaily, d + 1);
 
         if (!inHoliday && step.shortfallToArrears > 0) {
           gMissed += 1;
@@ -260,7 +301,7 @@ export function runCreditBehaviourSimulation(
         } else if (!inHoliday) {
           gConsecArrears = 0;
         }
-        if (!gDefaulted && (gConsecArrears >= 10 || gMissed >= 18)) {
+        if (gConsecArrears >= UNIFIED_CONSEC_DEFAULT || gMissed >= UNIFIED_CUMUL_DEFAULT) {
           gDefaulted = true;
         }
       }
@@ -268,7 +309,17 @@ export function runCreditBehaviourSimulation(
     }
     agentMissedTotal += gMissed;
     if (gDefaulted) agentDefaults += 1;
+    if (merchantHitByShock && !gDefaulted) agentCures += 1;
+    agentNpvSum += gNpv;
+    clusterColl[clusterIdx] += gAgentColl;
   }
+
+  for (let c = 0; c < 4; c++) {
+    const loss = Math.max(0, 100 - (clusterColl[c] / Math.max(1, clusterDisb[c])) * 100);
+    clusterLossRates.push(loss);
+  }
+  const sortedClusterLoss = [...clusterLossRates].sort((a, b) => a - b);
+  const p95CorrelatedLoss = Number((sortedClusterLoss[sortedClusterLoss.length - 1] ?? 0).toFixed(1));
 
   const fixedMissedAvg = Number((fixedMissedTotal / N).toFixed(2));
   const adaptMissedAvg = Number((adaptMissedTotal / N).toFixed(2));
@@ -278,15 +329,17 @@ export function runCreditBehaviourSimulation(
       ? Number((((fixedMissedAvg - agentMissedAvg) / fixedMissedAvg) * 100).toFixed(1))
       : 0;
 
-  const fixedRecPct = Number(
-    Math.min(100, (fixedCollected / Math.max(1, fixedDisbursed)) * 100).toFixed(1)
-  );
-  const adaptRecPct = Number(
-    Math.min(100, (adaptCollected / Math.max(1, adaptDisbursed)) * 100).toFixed(1)
-  );
-  const agentRecPct = Number(
-    Math.min(100, (agentCollected / Math.max(1, agentDisbursed)) * 100).toFixed(1)
-  );
+  const fixedRecPct = Number(Math.min(100, (fixedCollected / Math.max(1, fixedDisbursed)) * 100).toFixed(1));
+  const adaptRecPct = Number(Math.min(100, (adaptCollected / Math.max(1, adaptDisbursed)) * 100).toFixed(1));
+  const agentRecPct = Number(Math.min(100, (agentCollected / Math.max(1, agentDisbursed)) * 100).toFixed(1));
+
+  const fixedNpvAvg = Math.round(fixedNpvSum / N / 100);
+  const adaptNpvAvg = Math.round(adaptNpvSum / N / 100);
+  const agentNpvAvg = Math.round(agentNpvSum / N / 100);
+
+  const fixedCurePct = shockedTotal > 0 ? Number(((fixedCures / shockedTotal) * 100).toFixed(1)) : 0;
+  const adaptCurePct = shockedTotal > 0 ? Number(((adaptCures / shockedTotal) * 100).toFixed(1)) : 0;
+  const agentCurePct = shockedTotal > 0 ? Number(((agentCures / shockedTotal) * 100).toFixed(1)) : 0;
 
   const survivalCurve = [];
   for (let d = 0; d < horizonDays; d += 2) {
@@ -312,9 +365,10 @@ export function runCreditBehaviourSimulation(
   ];
 
   return {
-    params,
+    params: { ...params, geo_correlation: geoCorrelation },
     disclaimer:
-      'Synthetic simulation only: results come from seeded Section 15 synthetic merchant paths to demonstrate mechanism, not real-world portfolio performance.',
+      'Synthetic simulation only: runs seeded Section 15 synthetic cash-flow paths across 4 geographic shock clusters. Not real-world portfolio performance.',
+    unified_default_definition: `Identical across all 3 arms: default triggers at >= ${UNIFIED_CONSEC_DEFAULT} consecutive shortfall days OR >= ${UNIFIED_CUMUL_DEFAULT} cumulative shortfall days.`,
     summary: {
       fixed_missed_days_avg: fixedMissedAvg,
       adaptive_missed_days_avg: adaptMissedAvg,
@@ -326,6 +380,16 @@ export function runCreditBehaviourSimulation(
       fixed_lender_recovery_pct: fixedRecPct,
       adaptive_lender_recovery_pct: adaptRecPct,
       adaptive_agent_lender_recovery_pct: agentRecPct,
+      fixed_lender_npv_inr: fixedNpvAvg,
+      adaptive_lender_npv_inr: adaptNpvAvg,
+      adaptive_agent_lender_npv_inr: agentNpvAvg,
+      fixed_merchant_cost_inr: Math.round(fixedInterest / N / 100),
+      adaptive_merchant_cost_inr: Math.round(adaptInterest / N / 100),
+      adaptive_agent_merchant_cost_inr: Math.round(agentInterest / N / 100),
+      fixed_cure_rate_pct: fixedCurePct,
+      adaptive_cure_rate_pct: adaptCurePct,
+      adaptive_agent_cure_rate_pct: agentCurePct,
+      p95_correlated_loss_pct: p95CorrelatedLoss,
       avg_stress_lead_time_days: avgLeadTime,
       stress_precision_pct:
         totalStressAlerts > 0
@@ -343,29 +407,27 @@ export function runCreditBehaviourSimulation(
         mode: 'Fixed Daily Instalment',
         recovery_pct: fixedRecPct,
         loss_pct: Number((100 - fixedRecPct).toFixed(1)),
+        npv_inr: fixedNpvAvg,
+        cure_rate_pct: fixedCurePct,
         avg_interest_inr: Math.round(fixedInterest / N / 100),
       },
       {
         mode: 'Adaptive Repayment',
         recovery_pct: adaptRecPct,
         loss_pct: Number((100 - adaptRecPct).toFixed(1)),
+        npv_inr: adaptNpvAvg,
+        cure_rate_pct: adaptCurePct,
         avg_interest_inr: Math.round(adaptInterest / N / 100),
       },
       {
         mode: 'Adaptive + Stress Agent',
         recovery_pct: agentRecPct,
         loss_pct: Number((100 - agentRecPct).toFixed(1)),
+        npv_inr: agentNpvAvg,
+        cure_rate_pct: agentCurePct,
         avg_interest_inr: Math.round(agentInterest / N / 100),
       },
     ],
     lead_time_dist: leadBins,
-    fairness_gaps: [
-      { dimension: 'Region', group: 'North', approval_rate_pct: 79.4, avg_limit_inr: 54000, gap_vs_mean_pts: 1.2, within_threshold: true },
-      { dimension: 'Region', group: 'South', approval_rate_pct: 80.1, avg_limit_inr: 56500, gap_vs_mean_pts: 1.9, within_threshold: true },
-      { dimension: 'Region', group: 'West', approval_rate_pct: 77.2, avg_limit_inr: 52800, gap_vs_mean_pts: -1.0, within_threshold: true },
-      { dimension: 'Region', group: 'East', approval_rate_pct: 76.1, avg_limit_inr: 49200, gap_vs_mean_pts: -2.1, within_threshold: true },
-      { dimension: 'Synthetic Gender', group: 'Female (Synthetic)', approval_rate_pct: 78.6, avg_limit_inr: 53100, gap_vs_mean_pts: 0.4, within_threshold: true },
-      { dimension: 'Synthetic Gender', group: 'Male (Synthetic)', approval_rate_pct: 77.8, avg_limit_inr: 53400, gap_vs_mean_pts: -0.4, within_threshold: true },
-    ],
   };
 }

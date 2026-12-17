@@ -172,7 +172,7 @@ export function MerchantPwaWorkspace({
     if (!el || kfsScrolledEnd || !preview?.kfs_id) return;
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 16) {
       setKfsScrolledEnd(true);
-      await api.acknowledgeKfsScroll(preview.kfs_id).catch(() => {});
+      await api.acknowledgeKfsScroll(preview.kfs_id, preview.kfs?.body_hash).catch(() => {});
     }
   };
 
@@ -344,10 +344,14 @@ export function MerchantPwaWorkspace({
   const handleDeclareClosure = async () => {
     setBusyAction('closure');
     try {
-      const today = '2026-12-14';
-      const end = '2026-12-18';
+      const latestSettlementDate =
+        lineData?.settlements_30d?.[lineData.settlements_30d.length - 1]?.date ??
+        new Date().toISOString().slice(0, 10);
+      const dt = new Date(`${latestSettlementDate}T00:00:00Z`);
+      dt.setUTCDate(dt.getUTCDate() + 4);
+      const end = dt.toISOString().slice(0, 10);
       await api.declareClosedDays(selectedMerchantId, {
-        start_date: today,
+        start_date: latestSettlementDate,
         end_date: end,
         reason: closureReason,
       });
@@ -736,6 +740,24 @@ export function MerchantPwaWorkspace({
                       </button>
                     </div>
 
+                    {/* QR Loyalty Step-Down & Mandate Health */}
+                    {lineData.leakage && (
+                      <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="font-semibold text-slate-800">
+                            QR Retention: {lineData.leakage.retained_share_pct}%
+                          </span>
+                          <span className="text-slate-500 ml-2">
+                            {line.rate_stepdown_bps > 0
+                              ? `Loyalty APR Step-Down active (-${line.rate_stepdown_bps} bps)`
+                              : lineData.leakage.mandate_fallback_recommended
+                              ? `Mandate fallback suggested (${lineData.leakage.mandate_type})`
+                              : 'Steady primary QR channel'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Active Stress Check-in Prompt Banner if stress detected */}
                     {lineData.active_stress && line.status !== 'holiday' && (
                       <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
@@ -863,6 +885,14 @@ export function MerchantPwaWorkspace({
                           {explainData.cover_days} days
                         </span>
                       </div>
+                      {explainData.pd_conformal_interval && (
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Default Risk (80% Conformal CI)</span>
+                          <span className="font-mono font-semibold tabular-nums">
+                            {(explainData.pd * 100).toFixed(1)}% ({(explainData.pd_conformal_interval[0] * 100).toFixed(1)}–{(explainData.pd_conformal_interval[1] * 100).toFixed(1)}%)
+                          </span>
+                        </div>
+                      )}
                       <div className="flex justify-between">
                         <span className="text-slate-600">{t.tierCap}</span>
                         <span className="font-mono font-semibold tabular-nums">
@@ -1465,13 +1495,31 @@ export function MerchantPwaWorkspace({
               <div className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1">
                 <div className="flex justify-between font-mono text-[11px] text-slate-500">
                   <span>Trace {lastAgentRun.trace_id}</span>
-                  <span>Conf {(lastAgentRun.decision.confidence * 100).toFixed(0)}%</span>
+                  <span>Conf {(lastAgentRun.decision.confidence * 100).toFixed(0)}% · {lastAgentRun.llm_status}</span>
                 </div>
                 <div className="font-semibold text-slate-900">
                   Decision: {lastAgentRun.decision.decision} ({lastAgentRun.proposal_outcome.replace(/_/g, ' ')})
                 </div>
                 <p className="text-slate-600 leading-snug">{lastAgentRun.decision.reasoning_summary}</p>
+                {lastAgentRun.llm_error && (
+                  <p className="text-[11px] font-mono text-amber-800">
+                    LLM Notice: {lastAgentRun.llm_error}
+                  </p>
+                )}
               </div>
+
+              {lastAgentRun.intervention_estimates && lastAgentRun.intervention_estimates.length > 0 && (
+                <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
+                  {lastAgentRun.intervention_estimates.map((est) => (
+                    <div key={est.action} className="p-1.5 rounded bg-slate-50 border border-slate-200">
+                      <div className="font-semibold uppercase text-slate-800">{est.action}</div>
+                      <div className="text-[#0B4F6C]">
+                        {est.expected_net_benefit_inr >= 0 ? '+' : ''}₹{est.expected_net_benefit_inr}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="space-y-1.5 max-h-52 overflow-y-auto">
                 {lastAgentRun.steps.map((st) => (

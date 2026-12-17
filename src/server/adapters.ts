@@ -1,12 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { BANNED_PHRASES } from '../shared/i18n.ts';
 import type { LanguageCode, MessageRecord, PolicyConfig } from '../shared/types.ts';
-
-/**
- * Section 5.3 Adapters:
- * Every external system sits behind an interface with a mock implementation.
- * Swapping in a real provider requires zero changes outside this module.
- */
+import { type Clock, systemClock } from './clock.ts';
 
 export interface DisbursalRequest {
   merchant_id: string;
@@ -15,10 +10,12 @@ export interface DisbursalRequest {
   borrower_account_masked: string;
   payee_account_masked: string;
   ref: string;
+  simulate_failure?: boolean;
 }
 
 export interface DisbursalResult {
   success: boolean;
+  outbox_status: 'pending' | 'settled' | 'failed';
   utr_mock: string;
   flow_rail: 'lender_to_borrower_direct';
   error?: string;
@@ -30,39 +27,63 @@ export interface CollectRequest {
   amount_paise: number;
   source: 'daily_settlement_deduction' | 'upi_collect_early_repay' | 'cooling_off_return';
   ref: string;
+  simulate_failure?: boolean;
 }
 
 export interface CollectResult {
   success: boolean;
+  outbox_status: 'pending' | 'settled' | 'failed';
   utr_mock: string;
   flow_rail: 'borrower_to_lender_direct';
+  error?: string;
 }
 
 export class MockDisbursalCollectAdapter {
   /**
    * T-C4 Compliance Enforcer:
-   * Funds flow directly between borrower and lender accounts.
-   * No pool-account flow, no third-party payee on draw.
+   * Borrower account is resolved server-side; third-party payees are blocked.
+   * Models explicit outbox settlement status ('settled' | 'failed').
    */
   disburseToBorrower(req: DisbursalRequest): DisbursalResult {
     if (req.payee_account_masked !== req.borrower_account_masked) {
       return {
         success: false,
+        outbox_status: 'failed',
         utr_mock: '',
         flow_rail: 'lender_to_borrower_direct',
         error: 'COMPLIANCE_BLOCK_T_C4: Third-party payee forbidden. Funds may only credit borrower own account.',
       };
     }
+    if (req.simulate_failure) {
+      return {
+        success: false,
+        outbox_status: 'failed',
+        utr_mock: '',
+        flow_rail: 'lender_to_borrower_direct',
+        error: 'DISBURSAL_RAIL_TIMEOUT: Payment rail returned transient failure; queued for reconciliation.',
+      };
+    }
     return {
       success: true,
+      outbox_status: 'settled',
       utr_mock: `MOCK_IMPS_${Date.now().toString(36).toUpperCase()}`,
       flow_rail: 'lender_to_borrower_direct',
     };
   }
 
   collectToLender(req: CollectRequest): CollectResult {
+    if (req.simulate_failure) {
+      return {
+        success: false,
+        outbox_status: 'failed',
+        utr_mock: '',
+        flow_rail: 'borrower_to_lender_direct',
+        error: 'COLLECT_RAIL_DECLINED: UPI collect failed; ledger posting aborted.',
+      };
+    }
     return {
       success: true,
+      outbox_status: 'settled',
       utr_mock: `MOCK_UPI_${Date.now().toString(36).toUpperCase()}`,
       flow_rail: 'borrower_to_lender_direct',
     };
@@ -81,14 +102,19 @@ export interface ComplianceCheckResult {
   block_reason?: MessageRecord['status'];
 }
 
+function normalizeUnicode(input: string): string {
+  return input
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 export class MockMessengerAdapter {
   /**
-   * Enforces Section 9.5 & Section 13 (T-C7) fair collection conduct in code:
-   *  - Banned phrase list across ALL supported languages (en, hi, te)
-   *  - Contact window (default 08:00 to 19:00 local)
-   *  - Explicit active contact consent
-   *  - Frequency caps (max 1 per 3d, max 3 per 30d)
-   *  - Opt-out line & grievance contact present
+   * Enforces Section 9.5 & T-C7 fair collection conduct with Unicode NFKC normalization,
+   * strict opt-out clause matching, and real Clock + per-merchant timezone contact windows.
    */
   checkCompliance(params: {
     body: string;
@@ -97,43 +123,43 @@ export class MockMessengerAdapter {
     recentOutbound3d: number;
     recentOutbound30d: number;
     policy: PolicyConfig;
-    overrideHourLocal?: number;
+    timeZone?: string;
+    clock?: Clock;
   }): ComplianceCheckResult {
-    const lower = params.body.toLowerCase();
+    const normalized = normalizeUnicode(params.body);
     const bannedFound: string[] = [];
 
-    // Check banned phrases across ALL supported languages
     for (const phrases of Object.values(BANNED_PHRASES)) {
       for (const phrase of phrases) {
-        if (lower.includes(phrase.toLowerCase())) {
+        if (normalized.includes(normalizeUnicode(phrase))) {
           bannedFound.push(phrase);
         }
       }
     }
 
+    // Strict opt-out phrase check (must explicitly instruct how to opt out, not just contain word "stop")
     const hasOptOut =
-      lower.includes('stop') ||
-      params.body.includes('बंद') ||
-      params.body.includes('ఆపవచ్చు');
+      normalized.includes('stop these messages') ||
+      normalized.includes('stop messages anytime') ||
+      normalized.includes('संदेश कभी भी बंद कर') ||
+      normalized.includes('संदेश कभी भी बंद करें') ||
+      normalized.includes('సందేశాలను ఎప్పుడైనా ఆపవచ్చు') ||
+      normalized.includes('సందేశాలు ఎప్పుడైనా ఆపవచ్చు');
 
     const hasGrievance =
-      lower.includes('help:') ||
-      lower.includes('1800-') ||
-      params.body.includes('मदद:') ||
-      params.body.includes('సహాయం:');
+      normalized.includes('help: ') ||
+      normalized.includes('1800-120-0099') ||
+      normalized.includes('मदद: ') ||
+      normalized.includes('సహాయం: ');
 
     const lengthOk = params.body.length > 0 && params.body.length <= 600;
 
-    // Parse window_start / window_end (e.g. "08:00" to "19:00")
+    // Real Clock evaluation (NEVER forces 11:00 when outside contact window!)
+    const clk = params.clock ?? systemClock;
+    const localHr = clk.localHour(params.timeZone ?? 'Asia/Kolkata');
     const startHr = Number(params.policy.contact.window_start.split(':')[0] ?? 8);
     const endHr = Number(params.policy.contact.window_end.split(':')[0] ?? 19);
-    // In IST (UTC+5:30) or override for tests
-    const nowUtc = new Date();
-    const istMinutes = nowUtc.getUTCHours() * 60 + nowUtc.getUTCMinutes() + 330;
-    const istHour = Math.floor((istMinutes % 1440) / 60);
-    // For interactive demo convenience, default to 11:00 IST if not explicitly overridden by a test
-    const effectiveHour = params.overrideHourLocal !== undefined ? params.overrideHourLocal : (istHour >= startHr && istHour < endHr ? istHour : 11);
-    const withinWindow = effectiveHour >= startHr && effectiveHour < endHr;
+    const withinWindow = localHr >= startHr && localHr < endHr;
 
     const withinFrequencyCap =
       params.recentOutbound3d < params.policy.contact.max_per_3d &&
@@ -165,35 +191,27 @@ export class MockMessengerAdapter {
 }
 
 export class MockAccountAggregatorAdapter {
-  getEnrichment(merchantId: string, hasAaConsent: boolean) {
+  getEnrichment(merchantId: string, hasAaConsent: boolean, expectedDailyInflowPaise = 400000) {
     if (!hasAaConsent) {
-      return { consented: false, bank_inflow_volatility: null, existing_emi_burden_ratio: null };
+      return {
+        consented: false,
+        bank_inflow_volatility: null,
+        existing_emi_burden_ratio: null,
+        estimated_total_monthly_inflow_paise: null,
+      };
     }
     const seed = merchantId.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+    // Simulate total bank inflow (QR + non-QR UPI/cash deposits) for leakage detection
+    const multiplier = merchantId === 'm_imran' ? 1.58 : 1.12 + (seed % 15) / 100;
     return {
       consented: true,
       bank_inflow_volatility: Number((0.18 + (seed % 20) / 100).toFixed(2)),
       existing_emi_burden_ratio: Number((0.08 + (seed % 15) / 100).toFixed(2)),
+      estimated_total_monthly_inflow_paise: Math.round(expectedDailyInflowPaise * 30 * multiplier),
     };
   }
 }
 
-export class MockVoiceChannelAdapter {
-  createSoundboxPayload(merchantId: string, language: LanguageCode, text: string) {
-    return {
-      merchant_id: merchantId,
-      device: 'soundbox_v4_mock',
-      language,
-      speech_rate: 0.9,
-      spoken_text: text,
-      generated_at: new Date().toISOString(),
-    };
-  }
-}
-
-/**
- * Redacts anything resembling an account number or card number before sending to LLM or logs (Section 14).
- */
 export function redactSensitiveNumbers(input: string): string {
   return input.replace(/\b\d{9,18}\b/g, '[REDACTED_NUM]');
 }

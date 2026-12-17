@@ -27,6 +27,8 @@ export function AuditAndTestsConsole({ refreshKey }: AuditAndTestsConsoleProps) 
   const [runningTests, setRunningTests] = useState(false);
 
   const [auditRows, setAuditRows] = useState<any[]>([]);
+  const [chainValid, setChainValid] = useState<boolean>(true);
+  const [chainCount, setChainCount] = useState<number>(0);
   const [merchantFilter, setMerchantFilter] = useState('all');
   const [traceFilter, setTraceFilter] = useState('');
 
@@ -43,6 +45,8 @@ export function AuditAndTestsConsole({ refreshKey }: AuditAndTestsConsoleProps) 
   const loadAudit = async () => {
     const res = await api.getAudit(merchantFilter, traceFilter);
     setAuditRows(res.audit_log || []);
+    setChainValid(Boolean(res.chain_valid ?? true));
+    setChainCount(Number(res.chain_count ?? (res.audit_log?.length || 0)));
   };
 
   useEffect(() => {
@@ -183,13 +187,24 @@ export function AuditAndTestsConsole({ refreshKey }: AuditAndTestsConsoleProps) 
               </div>
             </div>
 
-            <button
-              onClick={handleExportAuditJson}
-              className="min-h-[38px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export Audit JSON (L4)
-            </button>
+            <div className="flex items-center gap-3">
+              <div
+                className={`px-3 py-1.5 rounded-lg text-xs font-mono font-semibold border ${
+                  chainValid
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-800'
+                }`}
+              >
+                SHA-256 Chain: {chainValid ? `VERIFIED (${chainCount} entries)` : 'HASH MISMATCH DETECTED'}
+              </div>
+              <button
+                onClick={handleExportAuditJson}
+                className="min-h-[38px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Audit JSON (L4)
+              </button>
+            </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">

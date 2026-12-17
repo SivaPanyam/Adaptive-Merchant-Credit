@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import * as yaml from 'js-yaml';
-import type { PolicyConfig, RiskBand } from '../shared/types.ts';
+import type { CreditLine, LineStatus, PolicyConfig, RiskBand } from '../shared/types.ts';
+import { PolicyConfigZodSchema } from './validation.ts';
 
 const POLICY_FILE_PATH = path.resolve(process.cwd(), 'config/policy.yaml');
 
@@ -10,11 +11,13 @@ export function loadDefaultPolicyYaml(): string {
 }
 
 export function parsePolicyYaml(rawYaml: string): PolicyConfig {
-  const parsed = yaml.load(rawYaml) as PolicyConfig;
-  if (!parsed || typeof parsed !== 'object' || !parsed.bands || !parsed.limits) {
-    throw new Error('Invalid policy.yaml structure: missing bands or limits.');
+  const parsed = yaml.load(rawYaml);
+  const validated = PolicyConfigZodSchema.safeParse(parsed);
+  if (!validated.success) {
+    const issues = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new Error(`Invalid policy.yaml: ${issues}`);
   }
-  return parsed;
+  return validated.data as PolicyConfig;
 }
 
 export function mapPdToBand(pd: number, policy: PolicyConfig): RiskBand {
@@ -34,6 +37,8 @@ export function computeLimitFormula(params: {
   completedDrawCycles: number;
   fraudScore: number;
   policy: PolicyConfig;
+  existingLine?: CreditLine;
+  hasOpenStress?: boolean;
 }): {
   eligible: boolean;
   declineReason?: 'short_history' | 'high_risk_band' | 'fraud_hold';
@@ -52,6 +57,8 @@ export function computeLimitFormula(params: {
     completedDrawCycles,
     fraudScore,
     policy,
+    existingLine,
+    hasOpenStress,
   } = params;
 
   const seasonFactor = Math.max(0.7, Math.min(1.3, Number(seasonFactorRaw.toFixed(3))));
@@ -95,9 +102,6 @@ export function computeLimitFormula(params: {
   const coverDays = policy.bands[band].cover_days;
   const rawLimit = Math.floor(baselineDailyPaise * seasonFactor * coverDays);
 
-  // Tier cap logic (Section 4.2)
-  // First 60 days on line OR fewer than 2 completed draw cycles -> Tier 1 cap (₹25,000)
-  // After that -> Tier 2 cap (₹1,00,000); Band C lower cap; Fraud 40-70 -> cap at Tier 1
   let tierCap =
     completedDrawCycles >= 2 ? policy.limits.tier2_cap : policy.limits.tier1_cap;
 
@@ -111,9 +115,13 @@ export function computeLimitFormula(params: {
     tierCap = Math.min(tierCap, policy.limits.tier1_cap);
   }
 
-  // Round down to nearest ₹1,000 (100,000 paise)
   const capped = Math.min(rawLimit, tierCap, policy.limits.max_cap);
-  const finalLimit = Math.max(0, Math.floor(capped / 100000) * 100000);
+  let finalLimit = Math.max(0, Math.floor(capped / 100000) * 100000);
+
+  // P3 Over-indebtedness & Hysteresis: Never cut an active merchant's limit mid-stress
+  if (existingLine && hasOpenStress && finalLimit < existingLine.limit) {
+    finalLimit = existingLine.limit;
+  }
 
   return {
     eligible: finalLimit > 0,
@@ -121,7 +129,8 @@ export function computeLimitFormula(params: {
     rawLimit,
     tierCap,
     finalLimit,
-    requiresManualReview: band === 'D' || finalLimit > policy.limits.tier2_cap || fraudScore >= policy.fraud.cap_threshold,
+    requiresManualReview:
+      band === 'D' || finalLimit > policy.limits.tier2_cap || fraudScore >= policy.fraud.cap_threshold,
   };
 }
 
@@ -131,6 +140,7 @@ export function evaluateHolidayPolicyGate(params: {
   fraudScore: number;
   confidence: number;
   outstandingPaise: number;
+  hasActiveStressEvent: boolean;
   policy: PolicyConfig;
 }): {
   allowed: boolean;
@@ -138,7 +148,33 @@ export function evaluateHolidayPolicyGate(params: {
   requiresHumanQueue: boolean;
   reason: string;
 } {
-  const { requestedDays, holidaysUsed90d, fraudScore, confidence, outstandingPaise, policy } = params;
+  const {
+    requestedDays,
+    holidaysUsed90d,
+    fraudScore,
+    confidence,
+    outstandingPaise,
+    hasActiveStressEvent,
+    policy,
+  } = params;
+
+  if (!Number.isInteger(requestedDays) || requestedDays < 1) {
+    return {
+      allowed: false,
+      autoApprove: false,
+      requiresHumanQueue: false,
+      reason: 'Requested holiday days must be an integer >= 1.',
+    };
+  }
+
+  if (!hasActiveStressEvent) {
+    return {
+      allowed: false,
+      autoApprove: false,
+      requiresHumanQueue: true,
+      reason: 'No active stress event found; holiday request routed to lender review.',
+    };
+  }
 
   if (holidaysUsed90d >= policy.holiday.max_per_90d) {
     return {
@@ -176,7 +212,6 @@ export function evaluateHolidayPolicyGate(params: {
     };
   }
 
-  // High-value line (> ₹75,000 outstanding) requires human approval per Section 9.5
   if (outstandingPaise > 7500000) {
     return {
       allowed: true,
@@ -201,4 +236,76 @@ export function evaluateHolidayPolicyGate(params: {
     requiresHumanQueue: true,
     reason: `Requested ${requestedDays} days exceeds auto-approve cap (${policy.holiday.auto_approve_max_days} days); routed to lender queue.`,
   };
+}
+
+/**
+ * Single authoritative state-transition gate for CreditLine status changes.
+ * No API route may mutate line.status directly without passing through this policy gate.
+ */
+export function applyPolicyLineTransition(params: {
+  line: CreditLine;
+  targetStatus: LineStatus;
+  fraudScore: number;
+  holidaysUsed90d: number;
+  hasActiveStressEvent: boolean;
+  hasRestructureConsent: boolean;
+  lenderCaseApproved: boolean;
+  requestedHolidayDays?: number;
+  policy: PolicyConfig;
+}): { allowed: boolean; reason: string } {
+  const {
+    line,
+    targetStatus,
+    fraudScore,
+    holidaysUsed90d,
+    hasActiveStressEvent,
+    hasRestructureConsent,
+    lenderCaseApproved,
+    requestedHolidayDays = 5,
+    policy,
+  } = params;
+
+  if (targetStatus === 'frozen') {
+    if (fraudScore <= policy.fraud.freeze_threshold && !lenderCaseApproved) {
+      return { allowed: false, reason: 'Freeze requires fraud score above threshold or ops decision.' };
+    }
+    line.status = 'frozen';
+    line.available = 0;
+    return { allowed: true, reason: 'Line frozen by fraud/ops policy.' };
+  }
+
+  if (targetStatus === 'holiday') {
+    if (!hasRestructureConsent) {
+      return { allowed: false, reason: 'Merchant consent required before activating repayment holiday.' };
+    }
+    if (line.status === 'frozen') {
+      return { allowed: false, reason: 'Frozen credit lines cannot enter repayment holiday.' };
+    }
+    const gate = evaluateHolidayPolicyGate({
+      requestedDays: requestedHolidayDays,
+      holidaysUsed90d,
+      fraudScore,
+      confidence: 0.8,
+      outstandingPaise: line.outstanding_principal + line.accrued_interest,
+      hasActiveStressEvent,
+      policy,
+    });
+    if (!gate.autoApprove && !lenderCaseApproved) {
+      return { allowed: false, reason: gate.reason };
+    }
+    line.status = 'holiday';
+    return { allowed: true, reason: gate.reason };
+  }
+
+  if (targetStatus === 'active') {
+    if (line.status === 'frozen' && fraudScore >= policy.fraud.freeze_threshold && !lenderCaseApproved) {
+      return { allowed: false, reason: 'Cannot unfreeze line without clearing fraud review.' };
+    }
+    line.status = 'active';
+    line.available = Math.max(0, line.limit - line.outstanding_principal);
+    return { allowed: true, reason: 'Line transitioned to active.' };
+  }
+
+  line.status = targetStatus;
+  return { allowed: true, reason: `Line transitioned to ${targetStatus}.` };
 }

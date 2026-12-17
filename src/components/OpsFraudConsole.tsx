@@ -48,8 +48,7 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
       action === 'confirm' ? 'approved' : 'rejected',
       action === 'confirm'
         ? 'Confirmed circular ring fraud. Draws remain frozen; existing balance untouched.'
-        : 'Cleared after ops review. Draws re-enabled.',
-      'ops_analyst_01'
+        : 'Cleared after ops review. Draws re-enabled.'
     );
     setStatusMsg(
       action === 'confirm'
@@ -60,16 +59,32 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
     onDataMutated();
   };
 
-  // Fixed clean coordinate layout for Fraud Ring SVG Network Graph
-  const nodeCoords: Record<string, { x: number; y: number }> = {
-    [selectedMerchantId]: { x: 260, y: 145 },
-    m_ring_partner_1: { x: 440, y: 80 },
-    m_ring_partner_2: { x: 440, y: 215 },
-    dev_hash_9f8a21: { x: 350, y: 40 },
-    vpa_hash_771a: { x: 110, y: 85 },
-    vpa_hash_882c: { x: 270, y: 245 },
-    vpa_hash_104f: { x: 105, y: 205 },
-  };
+  // Compute dynamic layout coordinates for all transaction-graph nodes by kind
+  const nodeCoords: Record<string, { x: number; y: number }> = {};
+  if (graphData?.graph?.nodes) {
+    const nodes = graphData.graph.nodes as Array<{ id: string; kind: string }>;
+    const merchants = nodes.filter((n) => n.kind === 'merchant');
+    const devices = nodes.filter((n) => n.kind === 'device');
+    const vpas = nodes.filter((n) => n.kind === 'payer_vpa');
+
+    merchants.forEach((n, idx) => {
+      if (n.id === selectedMerchantId) {
+        nodeCoords[n.id] = { x: 260, y: 145 };
+      } else {
+        const yStep = merchants.length <= 2 ? 145 : 70 + ((idx * 150) / Math.max(1, merchants.length - 1));
+        nodeCoords[n.id] = { x: 455, y: Math.round(yStep) };
+      }
+    });
+    devices.forEach((n, idx) => {
+      const x = devices.length === 1 ? 355 : 220 + idx * 140;
+      nodeCoords[n.id] = { x, y: 42 };
+    });
+    vpas.forEach((n, idx) => {
+      const y = vpas.length === 1 ? 145 : 65 + Math.round((idx * 175) / Math.max(1, vpas.length - 1));
+      const x = idx % 2 === 0 ? 95 : 155;
+      nodeCoords[n.id] = { x, y };
+    });
+  }
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -322,20 +337,22 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
           {/* Model KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Holdout AUC (LightGBM)</div>
+              <div className="text-xs text-slate-500">Holdout AUC (Monotonic GBDT)</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
-                {monitoring.metrics.auc_lgbm}
+                {monitoring.metrics.auc_gbdt}
               </div>
               <div className="text-xs text-slate-500 mt-1">
                 Baseline LR: {monitoring.metrics.auc_logistic_baseline}
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">KS Statistic</div>
+              <div className="text-xs text-slate-500">KS &amp; Conformal ±80%</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {monitoring.metrics.ks_statistic}
               </div>
-              <div className="text-xs text-slate-500 mt-1">Time-based split</div>
+              <div className="text-xs text-slate-500 font-mono mt-1">
+                Conformal ±{(monitoring.metrics.conformal_radius_80pct * 100).toFixed(1)}%
+              </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <div className="text-xs text-slate-500">Brier Score / ECE</div>
@@ -343,7 +360,7 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
                 {monitoring.metrics.brier_score}
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                ECE {monitoring.metrics.calibration_error_ece} (&lt; 0.05)
+                ECE {monitoring.metrics.calibration_error_ece} (&lt; 0.08)
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -369,17 +386,17 @@ export function OpsFraudConsole({ refreshKey, onDataMutated }: OpsFraudConsolePr
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Weekly Holdout AUC — Monotonic LightGBM vs Logistic Baseline
+                Holdout Chunk AUC — Monotonic GBDT vs Logistic Baseline
               </h3>
               <div className="h-56 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={monitoring.auc_over_time}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                     <XAxis dataKey="week" tick={{ fontSize: 11, fill: '#64748B' }} />
-                    <YAxis domain={[0.7, 0.9]} tick={{ fontSize: 11, fill: '#64748B' }} />
+                    <YAxis domain={[0.5, 1.0]} tick={{ fontSize: 11, fill: '#64748B' }} />
                     <Tooltip />
                     <Legend wrapperStyle={{ fontSize: 12 }} />
-                    <Line type="monotone" dataKey="lgbm_auc" name="LightGBM (Monotonic)" stroke="#0B4F6C" strokeWidth={2.5} />
+                    <Line type="monotone" dataKey="gbdt_auc" name="Monotonic GBDT" stroke="#0B4F6C" strokeWidth={2.5} />
                     <Line type="monotone" dataKey="baseline_auc" name="Logistic Baseline" stroke="#94A3B8" strokeWidth={2} strokeDasharray="4 4" />
                   </LineChart>
                 </ResponsiveContainer>

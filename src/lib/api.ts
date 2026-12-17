@@ -1,12 +1,52 @@
-import type { LanguageCode, SimulatorParams, SimulatorResult } from '../shared/types.ts';
+import type { LanguageCode, SimulatorParams, SimulatorResult, UserRole } from '../shared/types.ts';
+
+// Strictly memory-only bearer session token (never persisted to localStorage)
+let sessionToken: string | null = null;
+let activePrincipal: { role: UserRole; actor_id: string; merchant_id?: string } = {
+  role: 'merchant',
+  actor_id: 'm_ramesh',
+  merchant_id: 'm_ramesh',
+};
+let pendingAuthPromise: Promise<string> | null = null;
+
+async function issueSession(role: UserRole, actor_id: string, merchant_id?: string): Promise<string> {
+  const res = await fetch('/v1/auth/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role, actor_id, ...(merchant_id ? { merchant_id } : {}) }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to establish session');
+  }
+  sessionToken = data.token;
+  activePrincipal = data.principal;
+  return sessionToken!;
+}
+
+async function ensureSession(): Promise<string> {
+  if (sessionToken) return sessionToken;
+  if (!pendingAuthPromise) {
+    pendingAuthPromise = issueSession(
+      activePrincipal.role,
+      activePrincipal.actor_id,
+      activePrincipal.merchant_id
+    ).finally(() => {
+      pendingAuthPromise = null;
+    });
+  }
+  return pendingAuthPromise;
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const token = await ensureSession();
   const res = await fetch(url, {
+    ...options,
     headers: {
       'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
       ...(options?.headers ?? {}),
     },
-    ...options,
   });
   const data = await res.json();
   if (!res.ok) {
@@ -16,6 +56,13 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  switchSession: async (role: UserRole, actorId: string, merchantId?: string) => {
+    const token = await issueSession(role, actorId, merchantId);
+    return { token, principal: activePrincipal };
+  },
+
+  getPrincipal: () => activePrincipal,
+
   listMerchants: (params?: { band?: string; stress?: string; fraud?: string; featured?: boolean }) => {
     const sp = new URLSearchParams();
     if (params?.band) sp.set('band', params.band);
@@ -30,6 +77,7 @@ export const api = {
   getMerchantExplain: (id: string) => request<any>(`/v1/merchants/${id}/explain`),
   getMerchantDetail: (id: string) => request<any>(`/v1/merchants/${id}/detail`),
   getMerchantRepayments: (id: string) => request<any>(`/v1/merchants/${id}/repayments`),
+  getMerchantLeakage: (id: string) => request<any>(`/v1/merchants/${id}/leakage`),
 
   evaluateOffer: (id: string) =>
     request<any>(`/v1/merchants/${id}/offer:evaluate`, { method: 'POST', body: JSON.stringify({}) }),
@@ -45,8 +93,11 @@ export const api = {
   previewDraw: (payload: { merchant_id: string; amount: number; language: LanguageCode }) =>
     request<any>('/v1/draws:preview', { method: 'POST', body: JSON.stringify(payload) }),
 
-  acknowledgeKfsScroll: (kfsId: string) =>
-    request<any>(`/v1/kfs/${kfsId}/acknowledge-scroll`, { method: 'POST', body: JSON.stringify({}) }),
+  acknowledgeKfsScroll: (kfsId: string, bodyHash?: string) =>
+    request<any>(`/v1/kfs/${kfsId}/acknowledge-scroll`, {
+      method: 'POST',
+      body: JSON.stringify(bodyHash ? { body_hash: bodyHash } : {}),
+    }),
 
   confirmDraw: (payload: {
     merchant_id: string;
@@ -87,26 +138,26 @@ export const api = {
       body: JSON.stringify({ message, language }),
     }),
 
-  // Lender / Ops
+  // Lender / Ops (server derives decided_by/created_by/approved_by strictly from req.principal!)
   getPortfolioSummary: () => request<any>('/v1/portfolio/summary'),
   getCases: (status = 'all', kind = 'all') => request<any>(`/v1/cases?status=${status}&kind=${kind}`),
-  decideCase: (caseId: string, decision: 'approved' | 'rejected' | 'resolved', comment: string, decided_by: string) =>
+  decideCase: (caseId: string, decision: 'approved' | 'rejected' | 'resolved', comment: string) =>
     request<any>(`/v1/cases/${caseId}/decision`, {
       method: 'POST',
-      body: JSON.stringify({ decision, comment, decided_by }),
+      body: JSON.stringify({ decision, comment }),
     }),
 
   getFraudGraph: (merchantId: string) => request<any>(`/v1/fraud/graph/${merchantId}`),
   getPolicy: () => request<any>('/v1/policy'),
-  proposePolicy: (yaml: string, change_summary: string, created_by: string) =>
+  proposePolicy: (yaml: string, change_summary: string) =>
     request<any>('/v1/policy/propose', {
       method: 'POST',
-      body: JSON.stringify({ yaml, change_summary, created_by }),
+      body: JSON.stringify({ yaml, change_summary }),
     }),
-  approvePolicy: (version: number, approved_by: string) =>
+  approvePolicy: (version: number) =>
     request<any>(`/v1/policy/${version}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ approved_by }),
+      body: JSON.stringify({}),
     }),
 
   getAudit: (merchantId = 'all', traceId = '') => {
@@ -124,7 +175,6 @@ export const api = {
       body: JSON.stringify(params),
     }),
 
-  // Demo helpers & acceptance tests
   triggerRainShock: (merchantId: string) =>
     request<any>(`/v1/demo/trigger-rain-shock/${merchantId}`, { method: 'POST', body: JSON.stringify({}) }),
 

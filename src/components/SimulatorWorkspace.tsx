@@ -19,17 +19,25 @@ export function SimulatorWorkspace() {
   const [shockDepth, setShockDepth] = useState(65);
   const [shockLength, setShockLength] = useState(7);
   const [merchantCount, setMerchantCount] = useState(200);
+  const [geoCorrelation, setGeoCorrelation] = useState(35);
   const [seed, setSeed] = useState(42);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SimulatorResult | null>(null);
 
-  const runSim = async (depth = shockDepth, len = shockLength, n = merchantCount, s = seed) => {
+  const runSim = async (
+    depth = shockDepth,
+    len = shockLength,
+    n = merchantCount,
+    geo = geoCorrelation,
+    s = seed
+  ) => {
     setLoading(true);
     try {
       const res = await api.runSimulation({
         shock_depth_pct: depth,
         shock_length_days: len,
         merchant_count: n,
+        geo_correlation: geo / 100,
         seed: s,
       });
       setResult(res.simulation);
@@ -50,7 +58,7 @@ export function SimulatorWorkspace() {
             Fixed vs Adaptive Repayment Simulator
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Runs identical synthetic merchant sales paths with a local shock week under Fixed Daily Instalments, Adaptive Repayment, and Adaptive + Stress-Watch Agent.
+            Runs identical synthetic merchant cash-flow paths across Fixed Daily Instalments, Adaptive Repayment, and Adaptive + Stress-Watch Agent under a single unified default threshold.
           </p>
         </div>
         <button
@@ -63,20 +71,22 @@ export function SimulatorWorkspace() {
         </button>
       </div>
 
-      {/* Mandatory Synthetic Data Caveat (Section 15.3) */}
-      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
-        <strong>Synthetic Data Notice:</strong>{' '}
-        {result?.disclaimer ??
-          'Results are generated from seeded synthetic merchant cash-flow paths (Section 15) to demonstrate the adaptive repayment mechanism, not real-world lending performance.'}
+      {/* Unified Default Definition & Synthetic Data Caveat */}
+      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+        <div>
+          <strong>Synthetic Data &amp; Unified Default Rule:</strong>{' '}
+          {result?.disclaimer ??
+            'All three arms share an identical default definition (5+ consecutive missed/partial days OR 10+ cumulative shortfall days) on seeded synthetic cash flows.'}
+        </div>
       </div>
 
       {/* Parameter Sliders */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-4 gap-5">
+      <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-5 gap-5">
         <div>
           <div className="flex justify-between text-xs font-semibold text-slate-700 mb-2">
             <span className="flex items-center gap-1.5">
               <Sliders className="w-3.5 h-3.5 text-[#0B4F6C]" />
-              Shock Sales Drop
+              Shock Drop
             </span>
             <span className="font-mono text-[#0B4F6C]">-{shockDepth}%</span>
           </div>
@@ -117,8 +127,28 @@ export function SimulatorWorkspace() {
 
         <div>
           <div className="flex justify-between text-xs font-semibold text-slate-700 mb-2">
-            <span>Synthetic Cohort Size</span>
-            <span className="font-mono text-[#0B4F6C]">{merchantCount} merchants</span>
+            <span>Geo Correlation</span>
+            <span className="font-mono text-[#0B4F6C]">{geoCorrelation}%</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={5}
+            value={geoCorrelation}
+            onChange={(e) => setGeoCorrelation(Number(e.target.value))}
+            className="w-full accent-[#0B4F6C]"
+          />
+          <div className="flex justify-between text-[11px] font-mono text-slate-400 mt-1">
+            <span>Idiosyncratic</span>
+            <span>Citywide</span>
+          </div>
+        </div>
+
+        <div>
+          <div className="flex justify-between text-xs font-semibold text-slate-700 mb-2">
+            <span>Cohort Size</span>
+            <span className="font-mono text-[#0B4F6C]">{merchantCount}</span>
           </div>
           <input
             type="range"
@@ -137,7 +167,7 @@ export function SimulatorWorkspace() {
 
         <div>
           <div className="flex justify-between text-xs font-semibold text-slate-700 mb-2">
-            <span>Reproducible Seed</span>
+            <span>Seed</span>
             <span className="font-mono text-slate-600">#{seed}</span>
           </div>
           <input
@@ -149,12 +179,12 @@ export function SimulatorWorkspace() {
         </div>
       </div>
 
-      {/* Proof KPI Row */}
+      {/* Proof KPI Row + Portfolio Economics */}
       {result && (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Missed-Instalment Days Reduction</div>
+              <div className="text-xs text-slate-500">Shortfall / Missed Days Cut</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
                 -{result.summary.missed_days_reduction_pct}%
               </div>
@@ -164,45 +194,44 @@ export function SimulatorWorkspace() {
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Merchants Forced Into Default</div>
+              <div className="text-xs text-slate-500">Default Rate (Unified Rule)</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {result.summary.adaptive_agent_default_rate_pct}% vs {result.summary.fixed_default_rate_pct}%
               </div>
-              <div className="text-xs text-slate-500 mt-1">
-                Adaptive + Agent vs Fixed Daily
+              <div className="text-xs text-slate-500 font-mono mt-1">
+                Cure Rate: {result.summary.adaptive_agent_cure_rate_pct}% vs {result.summary.fixed_cure_rate_pct}%
               </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Lender Recovery Rate</div>
+              <div className="text-xs text-slate-500">Lender Recovery &amp; NPV</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-[#0B4F6C] mt-1">
                 {result.summary.adaptive_agent_lender_recovery_pct}%
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                Fixed baseline: {result.summary.fixed_lender_recovery_pct}%
+                NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')} (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')})
               </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Stress Alert Lead Time</div>
+              <div className="text-xs text-slate-500">Merchant Cost &amp; Tail Loss</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
-                {result.summary.avg_stress_lead_time_days} days
+                ₹{result.summary.adaptive_agent_merchant_cost_inr.toLocaleString('en-IN')}
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                Precision {result.summary.stress_precision_pct}% (Target &ge; 60%)
+                P95 Correlated Loss: {result.summary.p95_correlated_loss_pct}% · Lead {result.summary.avg_stress_lead_time_days}d
               </div>
             </div>
           </div>
 
-          {/* 4 Charts from Section 15.3 */}
+          {/* 4 Charts */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* 1. Survival Curve */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
               <h3 className="text-sm font-bold text-slate-900">
-                1. Survival Curve — Share of Merchants Staying Current After Shock Week (%)
+                1. Survival Curve — Share of Merchants Staying Current (%)
               </h3>
               <p className="text-xs text-slate-500">
-                Shock begins Day 21 (-{result.params.shock_depth_pct}% sales for {result.params.shock_length_days} days)
+                Unified default rule across all arms · Geo-clustered shock Day 21 (-{result.params.shock_depth_pct}% for {result.params.shock_length_days}d)
               </p>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -220,7 +249,6 @@ export function SimulatorWorkspace() {
               </div>
             </div>
 
-            {/* 2. Working Capital Days Left Distribution */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
               <h3 className="text-sm font-bold text-slate-900">
                 2. Merchant Working-Capital Days Left After Repayment
@@ -243,13 +271,12 @@ export function SimulatorWorkspace() {
               </div>
             </div>
 
-            {/* 3. Lender Recovery vs Loss Comparison */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
               <h3 className="text-sm font-bold text-slate-900">
                 3. Lender Recovery % vs Loss % Across Modes
               </h3>
               <p className="text-xs text-slate-500">
-                Avoiding forced shock defaults raises lender principal recovery
+                Precision {result.summary.stress_precision_pct}% · Mean merchant interest cost ₹{result.summary.fixed_merchant_cost_inr.toLocaleString('en-IN')} Fixed vs ₹{result.summary.adaptive_agent_merchant_cost_inr.toLocaleString('en-IN')} Adaptive
               </p>
               <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -266,7 +293,6 @@ export function SimulatorWorkspace() {
               </div>
             </div>
 
-            {/* 4. Stress Alert Lead Time */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
               <h3 className="text-sm font-bold text-slate-900">
                 4. Stress Alert Lead Time (Days Before Would-Be Fixed Default)

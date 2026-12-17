@@ -6,6 +6,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import type { LanguageCode } from './shared/types.ts';
+import { api } from './lib/api.ts';
 import { MerchantPwaWorkspace } from './components/MerchantPwaWorkspace.tsx';
 import { LenderConsole } from './components/LenderConsole.tsx';
 import { OpsFraudConsole } from './components/OpsFraudConsole.tsx';
@@ -23,7 +24,35 @@ export default function App() {
 
   const bumpRefresh = () => setRefreshKey((k) => k + 1);
 
-  const jumpToDemoStep = (tab: WorkspaceTab, merchantId?: string, lang?: LanguageCode) => {
+  const switchRoleForTab = async (tab: WorkspaceTab, merchantId = selectedMerchantId) => {
+    if (tab === 'merchant') {
+      await api.switchSession('merchant', merchantId, merchantId);
+    } else if (tab === 'lender') {
+      await api.switchSession('lender_officer', 'lender_officer_01');
+    } else if (tab === 'ops') {
+      await api.switchSession('ops_analyst', 'ops_analyst_01');
+    } else if (tab === 'audit') {
+      await api.switchSession('compliance_reader', 'compliance_reader_01');
+    } else {
+      await api.switchSession('lender_officer', 'lender_officer_01');
+    }
+  };
+
+  const handleSelectTab = async (tab: WorkspaceTab) => {
+    await switchRoleForTab(tab).catch(() => {});
+    setActiveTab(tab);
+  };
+
+  const handleSelectMerchant = async (id: string) => {
+    if (activeTab === 'merchant') {
+      await api.switchSession('merchant', id, id).catch(() => {});
+    }
+    setSelectedMerchantId(id);
+  };
+
+  const jumpToDemoStep = async (tab: WorkspaceTab, merchantId?: string, lang?: LanguageCode) => {
+    const targetM = merchantId ?? selectedMerchantId;
+    await switchRoleForTab(tab, targetM).catch(() => {});
     if (merchantId) setSelectedMerchantId(merchantId);
     if (lang) setLanguage(lang);
     setActiveTab(tab);
@@ -37,7 +66,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           {/* Zone 1: Single-element Brand Wordmark */}
           <button
-            onClick={() => setActiveTab('merchant')}
+            onClick={() => handleSelectTab('merchant')}
             className="font-display text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
             Adaptive Credit
@@ -56,7 +85,7 @@ export default function App() {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveTab(item.id as WorkspaceTab)}
+                  onClick={() => handleSelectTab(item.id as WorkspaceTab)}
                   className={`py-5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'border-[#0B4F6C] text-slate-900 font-semibold'
@@ -86,7 +115,7 @@ export default function App() {
         {activeTab === 'merchant' && (
           <MerchantPwaWorkspace
             selectedMerchantId={selectedMerchantId}
-            onSelectMerchant={setSelectedMerchantId}
+            onSelectMerchant={handleSelectMerchant}
             language={language}
             onChangeLanguage={setLanguage}
             onDataMutated={bumpRefresh}
@@ -108,18 +137,18 @@ export default function App() {
           <span>
             Adaptive Merchant Credit Prototype · Synthetic Data Only · No Real Money Moves · Regulated Lender Partner: SuryaFin NBFC Ltd.
           </span>
-          <span>Data Region: IN · Mock Adapters Active</span>
+          <span>Data Region: IN · Scoped HMAC Auth Active</span>
         </div>
       </footer>
 
-      {/* Section 19: 5-Minute Hackathon Demo Script Drawer */}
+      {/* 5-Minute Hackathon Demo Script Drawer */}
       {showDemoGuide && (
         <div className="fixed inset-0 z-50 bg-slate-950/40 backdrop-blur-xs flex justify-end">
           <div className="w-full max-w-md bg-white h-full shadow-2xl border-l border-slate-200 p-6 flex flex-col overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-200">
               <div>
                 <h2 className="text-lg font-bold text-slate-900">5-Minute Demo Walkthrough</h2>
-                <p className="text-xs text-slate-500">Jump directly to any Section 19 scenario</p>
+                <p className="text-xs text-slate-500">Jump directly to any test scenario</p>
               </div>
               <button
                 onClick={() => setShowDemoGuide(false)}
@@ -134,17 +163,17 @@ export default function App() {
               {[
                 {
                   step: '01. Offer in Hindi (45s)',
-                  desc: 'Open Ramesh (Tea Stall) in Hindi, view limit breakdown, SHAP reason codes, and Listen read-aloud.',
+                  desc: 'Open Ramesh (Tea Stall) in Hindi, inspect limit formula, 80% Conformal PD interval, SHAP drivers, and Listen read-aloud.',
                   action: () => jumpToDemoStep('merchant', 'm_ramesh', 'hi'),
                 },
                 {
                   step: '02. Draw + Scroll-Gated KFS (60s)',
-                  desc: 'Tap Get Money, slide amount, inspect busy/avg/slow day repayments, scroll KFS to bottom, consent & confirm.',
+                  desc: 'Tap Get Money, inspect empirical weekday-bootstrapped P10/P50/P90 scenarios, scroll KFS to bottom, consent & confirm.',
                   action: () => jumpToDemoStep('merchant', 'm_ramesh', 'hi'),
                 },
                 {
                   step: '03. Rain Week Shock + Stress Agent (60s)',
-                  desc: 'Click Trigger Rain Week Shock on Ramesh. Agent investigates, checks closed_days, drafts Hindi pause offer, auto-approves 5d holiday.',
+                  desc: 'Click Trigger Rain Week Shock on Ramesh. Multi-turn Stress-Watch Agent investigates, runs counterfactual NPV uplift, and activates 5d pause.',
                   action: () => jumpToDemoStep('merchant', 'm_ramesh', 'hi'),
                 },
                 {
@@ -159,17 +188,17 @@ export default function App() {
                 },
                 {
                   step: '06. Fixed vs Adaptive Simulator (45s)',
-                  desc: 'Compare survival curves, working-capital buffers, and lender recovery after a 65% shock week.',
+                  desc: 'Compare survival curves, unified defaults, Lender NPV, Cure Rate %, and P95 correlated geo-tail loss.',
                   action: () => jumpToDemoStep('simulator'),
                 },
                 {
-                  step: '07. Fraud Ring Graph & Prompt Injection (30s)',
-                  desc: 'Inspect Merchant X circular-volume graph in Ops Console, or test prompt injection in Help Chat.',
+                  step: '07. Union-Find Fraud Graph & Holdout AUC (30s)',
+                  desc: 'Inspect dynamically computed transaction ring graph and real holdout Monotonic GBDT metrics in Ops Console.',
                   action: () => jumpToDemoStep('ops'),
                 },
                 {
-                  step: '08. Audit Replay & Acceptance Tests',
-                  desc: 'Verify all Section 18 automated tests (10,000-scenario ledger invariant) & export JSON audit trail.',
+                  step: '08. Hash-Chained Audit & Property Tests',
+                  desc: 'Verify all Section 18 + OOD Fraud + Security tests and SHA-256 hash-chained audit trail.',
                   action: () => jumpToDemoStep('audit'),
                 },
               ].map((item) => (

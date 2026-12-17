@@ -3,6 +3,7 @@ export type LanguageCode = 'en' | 'hi' | 'te';
 export type UserRole =
   | 'merchant'
   | 'lender_officer'
+  | 'lender_checker'
   | 'ops_analyst'
   | 'compliance_reader'
   | 'admin';
@@ -103,6 +104,7 @@ export interface Merchant {
   city: string;
   city_tier: 1 | 2 | 3;
   state: string;
+  timezone: string; // e.g. Asia/Kolkata
   language_pref: LanguageCode;
   onboarded_at: string; // ISO date
   kyc_status: 'verified_mock' | 'pending_mock';
@@ -110,6 +112,20 @@ export interface Merchant {
   completed_draw_cycles: number;
   own_bank_account_masked: string;
   featured_scenario?: string;
+}
+
+export interface TransactionRecord {
+  id: string;
+  merchant_id: string;
+  ts: string;
+  date: string;
+  amount: number; // paise
+  payer_hash: string;
+  payer_vpa_hash: string;
+  device_hash: string;
+  channel: 'qr' | 'soundbox' | 'link';
+  type: 'pay' | 'refund' | 'chargeback';
+  status: 'success' | 'failed';
 }
 
 export interface SettlementDaily {
@@ -174,7 +190,7 @@ export interface ShapContribution {
   feature: string;
   label: string;
   value: number;
-  shap_log_odds: number; // positive increases PD (worse), negative decreases PD (better)
+  shap_log_odds: number;
   direction: 'risk_up' | 'risk_down';
 }
 
@@ -196,6 +212,7 @@ export interface DecisionRecord {
   lender_id: string;
   kind: 'offer' | 'limit_change' | 'decline' | 'draw_check';
   pd: number;
+  pd_conformal_interval: [number, number];
   band: RiskBand;
   baseline_daily: number;
   season_factor: number;
@@ -222,7 +239,8 @@ export interface CreditLine {
   arrears: number; // paise
   band: RiskBand;
   share_rate: number;
-  apr: number; // e.g. 0.24
+  apr: number;
+  rate_stepdown_bps: number; // P3: reward for high settlement retention
   max_tenure_days: number;
   status: LineStatus;
   holiday_until: string | null;
@@ -232,11 +250,25 @@ export interface CreditLine {
   updated_at: string;
 }
 
+export interface HolidayEventRecord {
+  id: string;
+  merchant_id: string;
+  line_id: string;
+  start_date: string;
+  end_date: string;
+  days: number;
+  status: 'active' | 'completed';
+  approved_by: string;
+  created_at: string;
+}
+
 export interface DrawRecord {
   id: string;
   line_id: string;
   merchant_id: string;
   amount: number; // paise
+  outstanding_principal: number; // paise tracked per draw
+  accrued_interest: number; // paise tracked per draw
   kfs_id: string;
   consent_id: string;
   apr: number;
@@ -254,18 +286,20 @@ export type LedgerEntryType =
   | 'early_repayment'
   | 'arrears'
   | 'cooling_off_reversal'
+  | 'reversal'
   | 'waiver_by_lender';
 
 export interface LedgerEntry {
   id: string;
+  idempotency_key: string; // unique (line_id, value_date, kind, ref)
   line_id: string;
   merchant_id: string;
   draw_id: string | null;
   type: LedgerEntryType;
-  amount: number; // paise (positive integer)
+  amount: number; // paise
   principal_component: number;
   interest_component: number;
-  balance_after: number; // total outstanding (principal + accrued_interest)
+  balance_after: number;
   value_date: string;
   ref: string;
   flow_rail: 'lender_to_borrower_direct' | 'borrower_to_lender_direct' | 'accrual_internal';
@@ -274,9 +308,11 @@ export interface LedgerEntry {
 
 export interface RepaymentRun {
   id: string;
+  run_key: string; // unique (line_id, date)
   line_id: string;
   merchant_id: string;
   date: string;
+  state: 'planned' | 'collected' | 'posted' | 'reversed';
   net_settlement: number;
   due: number;
   collected: number;
@@ -288,6 +324,7 @@ export interface RepaymentRun {
     share_amt: number;
     min_daily: number;
     max_daily: number;
+    days_remaining: number;
     outstanding_before: number;
     capped_by_settlement: boolean;
     reason_key: string;
@@ -300,6 +337,8 @@ export interface StressEvent {
   as_of: string;
   stress_score: number;
   level: 'none' | 'watch' | 'high' | 'critical';
+  changepoint_prob: number; // P3 Bayesian online changepoint probability
+  regime: 'normal' | 'temporary_shock' | 'structural_decline' | 'planned_closure';
   suppressed_by_closure: boolean;
   closure_note?: string;
   signals_json: {
@@ -312,16 +351,40 @@ export interface StressEvent {
     util_pressure: boolean;
     arrears_flag: boolean;
     consecutive_arrears_days: number;
+    data_completeness: number;
   };
   state: 'open' | 'proposed' | 'resolved';
   agent_trace_id?: string;
   created_at: string;
 }
 
+export interface InterventionEstimate {
+  action: 'none' | 'holiday' | 'restructure';
+  expected_lender_recovery_pct: number;
+  expected_merchant_survival_pct: number;
+  expected_net_benefit_inr: number;
+  rationale: string;
+}
+
+export interface LeakageAnalysis {
+  merchant_id: string;
+  as_of: string;
+  observed_30d_inr: number;
+  expected_30d_inr: number;
+  retained_share_pct: number;
+  leakage_score: number; // 0-100
+  risk_level: 'low' | 'moderate' | 'high';
+  signals: string[];
+  mandate_fallback_recommended: boolean;
+  mandate_type: 'UPI_AUTOPAY' | 'ENACH' | 'NONE';
+  rate_stepdown_eligible: boolean;
+  rate_stepdown_bps: number;
+}
+
 export interface CaseRecord {
   id: string;
   merchant_id: string;
-  kind: 'holiday' | 'restructure' | 'fraud_review' | 'complaint' | 'manual_limit_review';
+  kind: 'holiday' | 'restructure' | 'fraud_review' | 'complaint' | 'manual_limit_review' | 'fairness_appeal';
   proposed_by: 'agent' | 'system' | 'human';
   payload_json: Record<string, unknown>;
   rationale: string;
@@ -416,7 +479,9 @@ export interface KFSDocument {
   cooling_off_hours: number;
   grievance_officer: string;
   body: string;
+  body_hash: string;
   scrolled_to_end: boolean;
+  expires_at: string;
   version: string;
   created_at: string;
 }
@@ -443,6 +508,8 @@ export interface AuditLogEntry {
   before_json: unknown;
   after_json: unknown;
   trace_id: string;
+  prev_hash: string;
+  entry_hash: string;
   ts: string;
 }
 
@@ -459,13 +526,16 @@ export interface AgentRunResult {
   trace_id: string;
   merchant_id: string;
   stress_event_id: string;
-  engine: 'gemini-4-hydrogen' | 'deterministic_policy_agent';
+  engine: 'gemini-4-hydrogen-tool-loop' | 'deterministic-policy-workflow';
+  llm_status: 'active' | 'unconfigured' | 'error';
+  llm_error?: string;
   steps: AgentToolStep[];
   decision: {
     decision: 'none' | 'holiday' | 'restructure' | 'human_review';
     reasoning_summary: string;
     confidence: number;
   };
+  intervention_estimates?: InterventionEstimate[];
   proposal_outcome: 'auto_approved' | 'queued_human' | 'suppressed_closed_day' | 'no_action';
   message?: MessageRecord;
   case_created?: CaseRecord;
@@ -474,13 +544,15 @@ export interface AgentRunResult {
 export interface SimulatorParams {
   shock_depth_pct: number; // 40 to 80
   shock_length_days: number; // 3 to 14
-  merchant_count: number; // e.g. 200
+  merchant_count: number;
+  geo_correlation?: number; // 0 to 1
   seed: number;
 }
 
 export interface SimulatorResult {
   params: SimulatorParams;
   disclaimer: string;
+  unified_default_definition: string;
   summary: {
     fixed_missed_days_avg: number;
     adaptive_missed_days_avg: number;
@@ -492,6 +564,16 @@ export interface SimulatorResult {
     fixed_lender_recovery_pct: number;
     adaptive_lender_recovery_pct: number;
     adaptive_agent_lender_recovery_pct: number;
+    fixed_lender_npv_inr: number;
+    adaptive_lender_npv_inr: number;
+    adaptive_agent_lender_npv_inr: number;
+    fixed_merchant_cost_inr: number;
+    adaptive_merchant_cost_inr: number;
+    adaptive_agent_merchant_cost_inr: number;
+    fixed_cure_rate_pct: number;
+    adaptive_cure_rate_pct: number;
+    adaptive_agent_cure_rate_pct: number;
+    p95_correlated_loss_pct: number;
     avg_stress_lead_time_days: number;
     stress_precision_pct: number;
   };
@@ -511,18 +593,12 @@ export interface SimulatorResult {
     mode: string;
     recovery_pct: number;
     loss_pct: number;
+    npv_inr: number;
+    cure_rate_pct: number;
     avg_interest_inr: number;
   }>;
   lead_time_dist: Array<{
     days_before: string;
     alerts: number;
-  }>;
-  fairness_gaps: Array<{
-    dimension: string;
-    group: string;
-    approval_rate_pct: number;
-    avg_limit_inr: number;
-    gap_vs_mean_pts: number;
-    within_threshold: boolean;
   }>;
 }

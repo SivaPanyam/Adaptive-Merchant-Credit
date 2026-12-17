@@ -80,7 +80,8 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
   const handleCaseDecision = async (caseId: string, decision: 'approved' | 'rejected') => {
     setFeedback(null);
     try {
-      await api.decideCase(caseId, decision, comments[caseId] || 'Reviewed by lender officer', 'lender_officer_01');
+      await api.switchSession('lender_officer', 'lender_officer_01');
+      await api.decideCase(caseId, decision, comments[caseId] || 'Reviewed by lender officer');
       setFeedback({ kind: 'ok', text: `Case ${caseId} marked ${decision} and recorded in audit log.` });
       await loadAll();
       onDataMutated();
@@ -92,7 +93,8 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
   const handleProposePolicy = async () => {
     setFeedback(null);
     try {
-      const res = await api.proposePolicy(yamlDraft, changeSummary, makerActor);
+      await api.switchSession('lender_officer', makerActor);
+      const res = await api.proposePolicy(yamlDraft, changeSummary);
       setFeedback({
         kind: 'ok',
         text: `Policy v${res.proposal.version} proposed by ${makerActor}. Awaiting second approver (maker-checker).`,
@@ -107,7 +109,8 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
   const handleApprovePolicy = async (version: number) => {
     setFeedback(null);
     try {
-      await api.approvePolicy(version, checkerActor);
+      await api.switchSession('lender_checker', checkerActor);
+      await api.approvePolicy(version);
       setFeedback({
         kind: 'ok',
         text: `Policy v${version} approved by ${checkerActor} and is now active across the underwriting engine.`,
@@ -317,6 +320,14 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
                         )}{' '}
                         · Fraud {merchantDetail.fraud?.score ?? 0}/100
                       </div>
+                      {merchantDetail.leakage && (
+                        <div className="text-[11px] text-slate-600 mt-0.5">
+                          QR Retention {merchantDetail.leakage.retained_share_pct}% · Step-down -{merchantDetail.line?.rate_stepdown_bps ?? 0} bps
+                          {merchantDetail.leakage.mandate_fallback_recommended
+                            ? ` · Mandate Fallback: ${merchantDetail.leakage.mandate_type}`
+                            : ''}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -372,8 +383,11 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
                         Decision Explainability (SHAP Log-Odds Contributions)
                       </h3>
                       <span className="text-xs font-mono text-slate-500">
-                        PD {(merchantDetail.decisions[0].pd * 100).toFixed(2)}% · Band{' '}
-                        {merchantDetail.decisions[0].band}
+                        PD {(merchantDetail.decisions[0].pd * 100).toFixed(2)}%
+                        {merchantDetail.decisions[0].pd_conformal_interval
+                          ? ` [80% CI ${(merchantDetail.decisions[0].pd_conformal_interval[0] * 100).toFixed(1)}–${(merchantDetail.decisions[0].pd_conformal_interval[1] * 100).toFixed(1)}%]`
+                          : ''}{' '}
+                        · Band {merchantDetail.decisions[0].band}
                       </span>
                     </div>
                     <div className="h-52 w-full">
@@ -512,6 +526,21 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
                     </span>
                   </div>
                   <p className="text-sm text-slate-700 leading-relaxed">{c.rationale}</p>
+                  {c.intervention_estimates && (
+                    <div className="grid grid-cols-3 gap-2 pt-1 text-[11px] font-mono">
+                      {c.intervention_estimates.map((est: any) => (
+                        <div key={est.action} className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                          <div className="font-semibold text-slate-800 uppercase">{est.action}</div>
+                          <div className="text-slate-600">
+                            Rec {est.expected_lender_recovery_pct}% · Surv {est.expected_merchant_survival_pct}%
+                          </div>
+                          <div className="text-[#0B4F6C] font-semibold">
+                            Uplift {est.expected_net_benefit_inr >= 0 ? '+' : ''}₹{est.expected_net_benefit_inr}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="text-xs font-mono text-slate-500">
                     Payload: {JSON.stringify(c.payload_json)} · Trace {c.trace_id}
                   </div>

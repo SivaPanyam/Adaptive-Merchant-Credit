@@ -3,6 +3,7 @@ import type {
   LedgerEntry,
   PolicyConfig,
   RepaymentRun,
+  SettlementDaily,
 } from '../shared/types.ts';
 
 export interface DailyRepaymentCalcResult {
@@ -15,6 +16,7 @@ export interface DailyRepaymentCalcResult {
   newPrincipal: number;
   newAccruedInterest: number;
   newArrears: number;
+  daysRemaining: number;
   status: RepaymentRun['status'];
   ruleTrace: RepaymentRun['rule_trace_json'];
 }
@@ -22,10 +24,9 @@ export interface DailyRepaymentCalcResult {
 /**
  * Pure deterministic calculation of Section 4.4 & 4.5 Daily Interest + Adaptive Repayment.
  * Operates strictly in integer paise.
- * Invariants guaranteed:
- *   A1: due <= max(0, net_settlement_t)
- *   A2: net_settlement_t <= 0 -> due = 0, no negative balance
- *   A4: status === 'holiday' -> due = 0, interest still accrues if configured
+ * Fixes P1 tenure cap bug:
+ *   min_daily = ceil(outstanding_total / max(1, days_remaining))
+ *   so the balance clears inside max_tenure_days rather than decaying geometrically forever.
  */
 export function computeDailyRepaymentStep(params: {
   outstandingPrincipal: number;
@@ -33,7 +34,7 @@ export function computeDailyRepaymentStep(params: {
   arrears: number;
   apr: number;
   bandShare: number;
-  maxTenureDays: number;
+  daysRemaining: number;
   lineStatus: CreditLine['status'];
   netSettlement: number;
   policy: PolicyConfig;
@@ -44,13 +45,15 @@ export function computeDailyRepaymentStep(params: {
     arrears,
     apr,
     bandShare,
-    maxTenureDays,
+    daysRemaining,
     lineStatus,
     netSettlement,
     policy,
   } = params;
 
+  const safeDaysRem = Math.max(1, Math.round(daysRemaining));
   const totalBeforeAccrual = outstandingPrincipal + accruedInterest;
+
   if (totalBeforeAccrual <= 0) {
     return {
       due: 0,
@@ -62,12 +65,14 @@ export function computeDailyRepaymentStep(params: {
       newPrincipal: 0,
       newAccruedInterest: 0,
       newArrears: 0,
+      daysRemaining: safeDaysRem,
       status: 'no_balance',
       ruleTrace: {
         band_share: bandShare,
         share_amt: 0,
         min_daily: 0,
         max_daily: 0,
+        days_remaining: safeDaysRem,
         outstanding_before: 0,
         capped_by_settlement: false,
         reason_key: 'no_outstanding_balance',
@@ -75,9 +80,7 @@ export function computeDailyRepaymentStep(params: {
     };
   }
 
-  // Section 4.4: Simple daily accrual on outstanding principal only (no compounding)
-  const shouldAccrue =
-    lineStatus !== 'holiday' || policy.holiday.interest_accrues;
+  const shouldAccrue = lineStatus !== 'holiday' || policy.holiday.interest_accrues;
   const interestAccruedToday = shouldAccrue
     ? Math.round((outstandingPrincipal * apr) / 365)
     : 0;
@@ -85,7 +88,6 @@ export function computeDailyRepaymentStep(params: {
   const accruedAfter = accruedInterest + interestAccruedToday;
   const outstandingTotal = outstandingPrincipal + accruedAfter;
 
-  // Section 4.5 exact rule
   if (lineStatus === 'holiday') {
     return {
       due: 0,
@@ -97,12 +99,14 @@ export function computeDailyRepaymentStep(params: {
       newPrincipal: outstandingPrincipal,
       newAccruedInterest: accruedAfter,
       newArrears: arrears,
+      daysRemaining: safeDaysRem,
       status: 'paused_holiday',
       ruleTrace: {
         band_share: bandShare,
         share_amt: 0,
         min_daily: 0,
         max_daily: 0,
+        days_remaining: safeDaysRem,
         outstanding_before: outstandingTotal,
         capped_by_settlement: false,
         reason_key: 'holiday_active_zero_due',
@@ -121,12 +125,14 @@ export function computeDailyRepaymentStep(params: {
       newPrincipal: outstandingPrincipal,
       newAccruedInterest: accruedAfter,
       newArrears: arrears,
+      daysRemaining: safeDaysRem,
       status: 'paused_zero_sales',
       ruleTrace: {
         band_share: bandShare,
         share_amt: 0,
         min_daily: 0,
         max_daily: 0,
+        days_remaining: safeDaysRem,
         outstanding_before: outstandingTotal,
         capped_by_settlement: true,
         reason_key: 'zero_or_negative_net_settlement',
@@ -135,18 +141,20 @@ export function computeDailyRepaymentStep(params: {
   }
 
   const shareAmt = Math.round(bandShare * netSettlement);
-  const minDaily = Math.ceil(outstandingTotal / Math.max(1, maxTenureDays));
+  // True tenure floor using days remaining to due_by (never decays asymptotically!)
+  const minDaily = Math.ceil(outstandingTotal / safeDaysRem);
   const maxDaily = Math.ceil(
     outstandingTotal / Math.max(1, policy.repayment.max_daily_divisor)
   );
 
-  const clamped = Math.max(minDaily, Math.min(maxDaily, shareAmt));
+  // If safeDaysRem <= max_daily_divisor, minDaily >= maxDaily -> honor minDaily up to outstandingTotal
+  const upperBound = Math.max(minDaily, maxDaily);
+  const clamped = Math.max(minDaily, Math.min(upperBound, shareAmt));
   const targetBeforeNetCap = Math.min(clamped, outstandingTotal);
   const due = Math.min(targetBeforeNetCap, netSettlement);
   const cappedBySettlement = due < targetBeforeNetCap;
   const shortfallToArrears = Math.max(0, targetBeforeNetCap - due);
 
-  // Allocation: accrued interest first, then principal (Section 4.4)
   const interestPaid = Math.min(due, accruedAfter);
   const principalPaid = Math.min(due - interestPaid, outstandingPrincipal);
 
@@ -162,7 +170,7 @@ export function computeDailyRepaymentStep(params: {
     ? 'capped_at_todays_net_sales'
     : shareAmt < minDaily
     ? 'minimum_tenure_floor_applied'
-    : shareAmt > maxDaily
+    : shareAmt > upperBound
     ? 'daily_cap_applied_busy_day'
     : 'standard_adaptive_share';
 
@@ -176,12 +184,14 @@ export function computeDailyRepaymentStep(params: {
     newPrincipal,
     newAccruedInterest,
     newArrears,
+    daysRemaining: safeDaysRem,
     status,
     ruleTrace: {
       band_share: bandShare,
       share_amt: shareAmt,
       min_daily: minDaily,
-      max_daily: maxDaily,
+      max_daily: upperBound,
+      days_remaining: safeDaysRem,
       outstanding_before: outstandingTotal,
       capped_by_settlement: cappedBySettlement,
       reason_key: reasonKey,
@@ -192,7 +202,7 @@ export function computeDailyRepaymentStep(params: {
 /**
  * Recomputes balance directly from append-only ledger entries to verify Invariant A3.
  */
-export function computeBalanceFromLedger(entries: LedgerEntry[]): number {
+export function computeBalanceFromLedger(entries: readonly LedgerEntry[]): number {
   let bal = 0;
   for (const e of entries) {
     if (e.type === 'disburse' || e.type === 'interest') {
@@ -201,6 +211,7 @@ export function computeBalanceFromLedger(entries: LedgerEntry[]): number {
       e.type === 'repayment' ||
       e.type === 'early_repayment' ||
       e.type === 'cooling_off_reversal' ||
+      e.type === 'reversal' ||
       e.type === 'waiver_by_lender'
     ) {
       bal -= e.amount;
@@ -210,66 +221,117 @@ export function computeBalanceFromLedger(entries: LedgerEntry[]): number {
 }
 
 /**
- * Computes draw preview scenarios (busy / average / slow days) for Section 11 POST /v1/draws:preview
+ * P3 Merchant-Specific Bootstrapped KFS Scenarios:
+ * Bootstraps 100 simulated repayment trajectories directly from this merchant's
+ * own weekday-indexed historical settlements (no ₹1,500 floor, no fixed 1.45/1.0/0.55 multipliers!).
+ * Reports P10 (fast), P50 (median), and P90 (slow) days-to-clear & total interest cost.
  */
 export function computeDrawPreviewProjection(params: {
   amount: number;
   apr: number;
   bandShare: number;
-  medianDailyNet: number;
+  settlements: SettlementDaily[];
   maxTenureDays: number;
   policy: PolicyConfig;
 }) {
-  const { amount, apr, bandShare, medianDailyNet, maxTenureDays, policy } = params;
-  const safeBaseline = Math.max(150000, medianDailyNet);
+  const { amount, apr, bandShare, settlements, maxTenureDays, policy } = params;
 
-  const simulatePath = (salesMultiplier: number) => {
+  const recent90 = settlements.slice(-90);
+  const byWd: number[][] = [[], [], [], [], [], [], []];
+  for (const s of recent90) {
+    const wd = new Date(`${s.date}T00:00:00Z`).getUTCDay();
+    byWd[wd].push(s.net_settlement);
+  }
+  const allVals = recent90.map((s) => s.net_settlement);
+  const safeFallback = allVals.length > 0 ? allVals : [100000];
+
+  // Deterministic PRNG seeded on merchant's empirical distribution
+  let rngState = (amount ^ (recent90.length * 997)) >>> 0 || 42;
+  const nextRand = () => {
+    rngState = (rngState * 1664525 + 1013904223) >>> 0;
+    return rngState / 4294967296;
+  };
+
+  const runs: Array<{ days: number; totalInterest: number; avgDailyDue: number }> = [];
+  const N_BOOT = 90;
+
+  for (let b = 0; b < N_BOOT; b++) {
     let principal = amount;
     let interest = 0;
-    let totalInterestPaid = 0;
-    let days = 0;
-    let firstDayDue = 0;
+    let totalInterest = 0;
+    let totalPaid = 0;
+    let day = 0;
 
-    while (principal + interest > 0 && days < maxTenureDays * 2) {
-      days += 1;
+    while (principal + interest > 0 && day < maxTenureDays * 2) {
+      const wd = (day + 1) % 7;
+      const pool = byWd[wd].length > 0 ? byWd[wd] : safeFallback;
+      const sampledNet = pool[Math.floor(nextRand() * pool.length)];
+
       const step = computeDailyRepaymentStep({
         outstandingPrincipal: principal,
         accruedInterest: interest,
         arrears: 0,
         apr,
         bandShare,
-        maxTenureDays,
+        daysRemaining: Math.max(1, maxTenureDays - day),
         lineStatus: 'active',
-        netSettlement: Math.round(safeBaseline * salesMultiplier),
+        netSettlement: sampledNet,
         policy,
       });
-      if (days === 1) firstDayDue = step.due;
       principal = step.newPrincipal;
       interest = step.newAccruedInterest;
-      totalInterestPaid += step.interestPaid;
+      totalInterest += step.interestPaid;
+      totalPaid += step.collected;
+      day += 1;
     }
-    return { firstDayDue, days, totalInterestPaid };
-  };
 
-  const busy = simulatePath(1.45);
-  const avg = simulatePath(1.0);
-  const slow = simulatePath(0.55);
+    runs.push({
+      days: day,
+      totalInterest,
+      avgDailyDue: Math.round(totalPaid / Math.max(1, day)),
+    });
+  }
+
+  const byDaysAsc = [...runs].sort((a, b) => a.days - b.days);
+  const byCostAsc = [...runs].sort((a, b) => a.totalInterest - b.totalInterest);
+
+  const p10Idx = Math.floor(N_BOOT * 0.1);
+  const p50Idx = Math.floor(N_BOOT * 0.5);
+  const p90Idx = Math.min(N_BOOT - 1, Math.floor(N_BOOT * 0.9));
+
+  const sortedNets = [...safeFallback].sort((a, b) => a - b);
+  const netP90 = sortedNets[Math.min(sortedNets.length - 1, Math.floor(sortedNets.length * 0.9))];
+  const netP50 = sortedNets[Math.floor(sortedNets.length * 0.5)];
+  const netP10 = sortedNets[Math.floor(sortedNets.length * 0.1)];
+
+  const stepAt = (net: number) =>
+    computeDailyRepaymentStep({
+      outstandingPrincipal: amount,
+      accruedInterest: 0,
+      arrears: 0,
+      apr,
+      bandShare,
+      daysRemaining: maxTenureDays,
+      lineStatus: 'active',
+      netSettlement: net,
+      policy,
+    }).due;
 
   return {
     expected_daily_due: {
-      busy_day: busy.firstDayDue,
-      average_day: avg.firstDayDue,
-      slow_day: slow.firstDayDue,
+      busy_day: stepAt(netP90),
+      average_day: stepAt(netP50),
+      slow_day: stepAt(netP10),
     },
     estimated_days_to_clear: {
-      fast: busy.days,
-      average: avg.days,
-      slow: slow.days,
+      fast: byDaysAsc[p10Idx].days,
+      average: byDaysAsc[p50Idx].days,
+      slow: byDaysAsc[p90Idx].days,
     },
     total_cost_scenarios: {
-      fast: busy.totalInterestPaid,
-      average: avg.totalInterestPaid,
-      slow: slow.totalInterestPaid,
+      fast: byCostAsc[p10Idx].totalInterest,
+      average: byCostAsc[p50Idx].totalInterest,
+      slow: byCostAsc[p90Idx].totalInterest,
     },
   };
 }
