@@ -1,0 +1,8 @@
+{
+  "name": "Adaptive Merchant Credit",
+  "description": "Revolving cash-flow-based credit line for small merchants with adaptive daily settlement repayment, explainable risk scoring, fraud detection, and a guardrailed AI stress-watch agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

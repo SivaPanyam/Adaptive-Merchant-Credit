@@ -1,0 +1,74 @@
+version: 1
+region: IN
+lender_id: "LND_SURYAFIN_NBFC_01"
+lender_name: "SuryaFin NBFC Ltd."
+grievance_officer: "R. Nair, Grievance Redressal Officer — grievance@suryafin-demo.in · 1800-120-0099"
+cooling_off_hours: 72
+bands:
+  A:
+    pd_max: 0.03
+    cover_days: 15
+    share: 0.12
+    apr: 0.22
+    action: "auto-offer"
+  B:
+    pd_max: 0.07
+    cover_days: 10
+    share: 0.15
+    apr: 0.24
+    action: "auto-offer"
+  C:
+    pd_max: 0.12
+    cover_days: 6
+    share: 0.18
+    apr: 0.28
+    action: "auto-offer-capped"
+  D:
+    pd_max: 0.20
+    cover_days: 3
+    share: 0.20
+    apr: 0.32
+    action: "small-line-manual-review"
+  E:
+    pd_max: 1.00
+    cover_days: 0
+    share: 0.0
+    apr: 0.0
+    action: "decline"
+limits:
+  tier1_cap: 2500000
+  tier2_cap: 10000000
+  max_cap: 50000000
+  min_history_days: 180
+  min_active_days: 120
+repayment:
+  max_tenure_days: 120
+  max_daily_divisor: 20
+holiday:
+  max_days: 7
+  max_per_90d: 2
+  interest_accrues: true
+  auto_approve_max_days: 5
+restructure:
+  max_extension_days: 60
+  needs_human: true
+stress:
+  weights:
+    sustained: 40
+    trend: 20
+    util: 20
+    arrears: 20
+  watch: 40
+  high: 60
+  critical: 80
+fraud:
+  cap_threshold: 40
+  freeze_threshold: 70
+contact:
+  window_start: "08:00"
+  window_end: "19:00"
+  max_per_3d: 1
+  max_per_30d: 3
+fairness:
+  max_gap_points: 5
+dlg_cap_percent: 5

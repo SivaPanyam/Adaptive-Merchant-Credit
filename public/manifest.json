@@ -1,0 +1,10 @@
+{
+  "name": "Adaptive Merchant Credit",
+  "short_name": "AdaptiveCredit",
+  "description": "Cash-flow revolving credit line for small merchants with adaptive daily settlement repayment.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0B4F6C",
+  "icons": []
+}

@@ -1,0 +1,528 @@
+export type LanguageCode = 'en' | 'hi' | 'te';
+
+export type UserRole =
+  | 'merchant'
+  | 'lender_officer'
+  | 'ops_analyst'
+  | 'compliance_reader'
+  | 'admin';
+
+export type RiskBand = 'A' | 'B' | 'C' | 'D' | 'E';
+
+export type LineStatus = 'active' | 'holiday' | 'frozen' | 'closed' | 'not_eligible';
+
+export type MerchantArchetype =
+  | 'stable_kirana'
+  | 'street_food'
+  | 'pharmacy'
+  | 'seasonal_sweets'
+  | 'home_tailoring'
+  | 'weekend_retail'
+  | 'online_seller'
+  | 'fraud_circular'
+  | 'thin_history';
+
+export interface PolicyBandConfig {
+  pd_max: number;
+  cover_days: number;
+  share: number;
+  apr: number;
+  action: string;
+}
+
+export interface PolicyConfig {
+  version: number;
+  region: string;
+  lender_id: string;
+  lender_name: string;
+  grievance_officer: string;
+  cooling_off_hours: number;
+  bands: Record<RiskBand, PolicyBandConfig>;
+  limits: {
+    tier1_cap: number; // paise
+    tier2_cap: number; // paise
+    max_cap: number; // paise
+    min_history_days: number;
+    min_active_days: number;
+  };
+  repayment: {
+    max_tenure_days: number;
+    max_daily_divisor: number;
+  };
+  holiday: {
+    max_days: number;
+    max_per_90d: number;
+    interest_accrues: boolean;
+    auto_approve_max_days: number;
+  };
+  restructure: {
+    max_extension_days: number;
+    needs_human: boolean;
+  };
+  stress: {
+    weights: {
+      sustained: number;
+      trend: number;
+      util: number;
+      arrears: number;
+    };
+    watch: number;
+    high: number;
+    critical: number;
+  };
+  fraud: {
+    cap_threshold: number;
+    freeze_threshold: number;
+  };
+  contact: {
+    window_start: string;
+    window_end: string;
+    max_per_3d: number;
+    max_per_30d: number;
+  };
+  fairness: {
+    max_gap_points: number;
+  };
+  dlg_cap_percent: number;
+}
+
+export interface MerchantFairnessAttributes {
+  merchant_id: string;
+  region: 'North' | 'South' | 'West' | 'East';
+  synthetic_gender: 'F' | 'M';
+  business_type: string;
+}
+
+export interface Merchant {
+  id: string;
+  merchant_ref: string;
+  name_masked: string;
+  shop_name: string;
+  archetype: MerchantArchetype;
+  business_type: string;
+  city: string;
+  city_tier: 1 | 2 | 3;
+  state: string;
+  language_pref: LanguageCode;
+  onboarded_at: string; // ISO date
+  kyc_status: 'verified_mock' | 'pending_mock';
+  status: 'active' | 'review' | 'frozen';
+  completed_draw_cycles: number;
+  own_bank_account_masked: string;
+  featured_scenario?: string;
+}
+
+export interface SettlementDaily {
+  id: string;
+  merchant_id: string;
+  date: string; // YYYY-MM-DD
+  gross_collections: number; // paise
+  refunds: number; // paise
+  chargebacks: number; // paise
+  fees: number; // paise
+  net_settlement: number; // paise
+  txn_count: number;
+  unique_payers: number;
+  repeat_payer_ratio: number;
+  top1_payer_share: number;
+  top5_hhi: number;
+  uniform_ticket_score: number;
+  device_heartbeat_ok: boolean;
+}
+
+export type ConsentType =
+  | 'data_use'
+  | 'aa_data'
+  | 'draw'
+  | 'auto_deduct'
+  | 'contact'
+  | 'restructure';
+
+export interface ConsentRecord {
+  id: string;
+  merchant_id: string;
+  type: ConsentType;
+  text_version: string;
+  language: LanguageCode;
+  granted_at: string;
+  revoked_at: string | null;
+  channel: 'merchant_pwa' | 'whatsapp_mock' | 'voice_mock';
+}
+
+export interface FeatureVector {
+  mean_daily_net_30d: number;
+  median_daily_net_90d: number;
+  trend_slope_60d: number;
+  active_days_ratio_90d: number;
+  cv_daily_settlement: number;
+  weekday_pattern_strength: number;
+  max_drawdown_week: number;
+  mean_ticket_size: number;
+  unique_payers_90d: number;
+  repeat_payer_share: number;
+  top5_payer_hhi: number;
+  refund_rate_60d: number;
+  chargeback_rate_60d: number;
+  tenure_days: number;
+  active_trading_days: number;
+  seasonality_factor: number;
+  past_arrears_days: number;
+  utilisation_ratio: number;
+}
+
+export interface ShapContribution {
+  feature: string;
+  label: string;
+  value: number;
+  shap_log_odds: number; // positive increases PD (worse), negative decreases PD (better)
+  direction: 'risk_up' | 'risk_down';
+}
+
+export type ReasonCodeKey =
+  | 'high_volatility'
+  | 'low_repeat_customers'
+  | 'high_refunds'
+  | 'short_history'
+  | 'low_active_days'
+  | 'past_arrears'
+  | 'fraud_hold'
+  | 'strong_cashflow'
+  | 'consistent_trading'
+  | 'loyal_customers';
+
+export interface DecisionRecord {
+  id: string;
+  merchant_id: string;
+  lender_id: string;
+  kind: 'offer' | 'limit_change' | 'decline' | 'draw_check';
+  pd: number;
+  band: RiskBand;
+  baseline_daily: number;
+  season_factor: number;
+  raw_limit: number;
+  tier_cap: number;
+  limit: number; // paise
+  reason_codes: ReasonCodeKey[];
+  shap_json: ShapContribution[];
+  fraud_score: number;
+  policy_version: number;
+  model_version: string;
+  created_at: string;
+  trace_id: string;
+}
+
+export interface CreditLine {
+  id: string;
+  merchant_id: string;
+  lender_id: string;
+  limit: number; // paise
+  available: number; // paise
+  outstanding_principal: number; // paise
+  accrued_interest: number; // paise
+  arrears: number; // paise
+  band: RiskBand;
+  share_rate: number;
+  apr: number; // e.g. 0.24
+  max_tenure_days: number;
+  status: LineStatus;
+  holiday_until: string | null;
+  holidays_used_90d: number;
+  restructured_once: boolean;
+  opened_at: string;
+  updated_at: string;
+}
+
+export interface DrawRecord {
+  id: string;
+  line_id: string;
+  merchant_id: string;
+  amount: number; // paise
+  kfs_id: string;
+  consent_id: string;
+  apr: number;
+  drawn_at: string;
+  due_by: string;
+  cooling_off_until: string;
+  destination_account_masked: string;
+  status: 'active' | 'repaid' | 'cancelled_cooling_off';
+}
+
+export type LedgerEntryType =
+  | 'disburse'
+  | 'interest'
+  | 'repayment'
+  | 'early_repayment'
+  | 'arrears'
+  | 'cooling_off_reversal'
+  | 'waiver_by_lender';
+
+export interface LedgerEntry {
+  id: string;
+  line_id: string;
+  merchant_id: string;
+  draw_id: string | null;
+  type: LedgerEntryType;
+  amount: number; // paise (positive integer)
+  principal_component: number;
+  interest_component: number;
+  balance_after: number; // total outstanding (principal + accrued_interest)
+  value_date: string;
+  ref: string;
+  flow_rail: 'lender_to_borrower_direct' | 'borrower_to_lender_direct' | 'accrual_internal';
+  created_at: string;
+}
+
+export interface RepaymentRun {
+  id: string;
+  line_id: string;
+  merchant_id: string;
+  date: string;
+  net_settlement: number;
+  due: number;
+  collected: number;
+  shortfall_to_arrears: number;
+  arrears_after: number;
+  status: 'paid' | 'partial' | 'paused_holiday' | 'paused_zero_sales' | 'no_balance';
+  rule_trace_json: {
+    band_share: number;
+    share_amt: number;
+    min_daily: number;
+    max_daily: number;
+    outstanding_before: number;
+    capped_by_settlement: boolean;
+    reason_key: string;
+  };
+}
+
+export interface StressEvent {
+  id: string;
+  merchant_id: string;
+  as_of: string;
+  stress_score: number;
+  level: 'none' | 'watch' | 'high' | 'critical';
+  suppressed_by_closure: boolean;
+  closure_note?: string;
+  signals_json: {
+    baseline_wd: number;
+    latest_ratio: number;
+    sustained_drop: boolean;
+    days_below_60pct: number;
+    trend_drop: boolean;
+    mean_14d_ratio: number;
+    util_pressure: boolean;
+    arrears_flag: boolean;
+    consecutive_arrears_days: number;
+  };
+  state: 'open' | 'proposed' | 'resolved';
+  agent_trace_id?: string;
+  created_at: string;
+}
+
+export interface CaseRecord {
+  id: string;
+  merchant_id: string;
+  kind: 'holiday' | 'restructure' | 'fraud_review' | 'complaint' | 'manual_limit_review';
+  proposed_by: 'agent' | 'system' | 'human';
+  payload_json: Record<string, unknown>;
+  rationale: string;
+  confidence?: number;
+  status: 'open' | 'approved' | 'rejected' | 'resolved';
+  assigned_to: string;
+  decided_by: string | null;
+  decided_at: string | null;
+  decision_comment?: string;
+  sla_due_at?: string;
+  trace_id: string;
+  created_at: string;
+}
+
+export interface MessageRecord {
+  id: string;
+  merchant_id: string;
+  channel: 'in_app' | 'whatsapp_mock' | 'soundbox_voice_mock';
+  direction: 'outbound' | 'inbound';
+  language: LanguageCode;
+  template_id: string;
+  body: string;
+  back_translation_en?: string;
+  sent_at: string;
+  status: 'draft' | 'sent' | 'blocked_compliance' | 'blocked_window' | 'blocked_consent' | 'blocked_freq_cap';
+  compliance_check_json: {
+    passed: boolean;
+    banned_phrases_found: string[];
+    has_opt_out: boolean;
+    has_grievance: boolean;
+    length_ok: boolean;
+    within_window: boolean;
+    has_consent: boolean;
+    within_frequency_cap: boolean;
+  };
+  trace_id: string;
+}
+
+export interface ClosedDayRecord {
+  id: string;
+  merchant_id: string;
+  start_date: string;
+  end_date: string;
+  reason: string;
+  source: 'merchant' | 'calendar';
+  created_at: string;
+}
+
+export interface FraudFlagRecord {
+  id: string;
+  merchant_id: string;
+  as_of: string;
+  score: number;
+  rule_score: number;
+  anomaly_score: number;
+  graph_score: number;
+  flags: string[];
+  action_taken: 'none' | 'tier1_cap_review' | 'freeze_draws_case';
+  linked_entities: {
+    shared_devices: string[];
+    linked_merchants: string[];
+    circular_payers: string[];
+  };
+  status: 'open' | 'confirmed_fraud' | 'cleared';
+  updated_at: string;
+}
+
+export interface KFSDocument {
+  id: string;
+  draw_id: string | null;
+  merchant_id: string;
+  lender_id: string;
+  lender_name: string;
+  language: LanguageCode;
+  amount: number;
+  apr_percent: number;
+  expected_daily_due: {
+    busy_day: number;
+    average_day: number;
+    slow_day: number;
+  };
+  estimated_days_to_clear: {
+    fast: number;
+    average: number;
+    slow: number;
+  };
+  total_cost_scenarios_json: {
+    fast: number;
+    average: number;
+    slow: number;
+  };
+  cooling_off_hours: number;
+  grievance_officer: string;
+  body: string;
+  scrolled_to_end: boolean;
+  version: string;
+  created_at: string;
+}
+
+export interface PolicyVersionRecord {
+  id: string;
+  version: number;
+  yaml: string;
+  status: 'active' | 'pending_approval' | 'superseded' | 'rejected';
+  created_by: string;
+  approved_by: string | null;
+  change_summary: string;
+  active_from: string | null;
+  created_at: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actor_type: 'user' | 'system' | 'agent';
+  actor_id: string;
+  action: string;
+  entity: string;
+  entity_id: string;
+  before_json: unknown;
+  after_json: unknown;
+  trace_id: string;
+  ts: string;
+}
+
+export interface AgentToolStep {
+  step: number;
+  tool: string;
+  args: Record<string, unknown>;
+  allowed: boolean;
+  result: unknown;
+  ts: string;
+}
+
+export interface AgentRunResult {
+  trace_id: string;
+  merchant_id: string;
+  stress_event_id: string;
+  engine: 'gemini-4-hydrogen' | 'deterministic_policy_agent';
+  steps: AgentToolStep[];
+  decision: {
+    decision: 'none' | 'holiday' | 'restructure' | 'human_review';
+    reasoning_summary: string;
+    confidence: number;
+  };
+  proposal_outcome: 'auto_approved' | 'queued_human' | 'suppressed_closed_day' | 'no_action';
+  message?: MessageRecord;
+  case_created?: CaseRecord;
+}
+
+export interface SimulatorParams {
+  shock_depth_pct: number; // 40 to 80
+  shock_length_days: number; // 3 to 14
+  merchant_count: number; // e.g. 200
+  seed: number;
+}
+
+export interface SimulatorResult {
+  params: SimulatorParams;
+  disclaimer: string;
+  summary: {
+    fixed_missed_days_avg: number;
+    adaptive_missed_days_avg: number;
+    adaptive_agent_missed_days_avg: number;
+    missed_days_reduction_pct: number;
+    fixed_default_rate_pct: number;
+    adaptive_default_rate_pct: number;
+    adaptive_agent_default_rate_pct: number;
+    fixed_lender_recovery_pct: number;
+    adaptive_lender_recovery_pct: number;
+    adaptive_agent_lender_recovery_pct: number;
+    avg_stress_lead_time_days: number;
+    stress_precision_pct: number;
+  };
+  survival_curve: Array<{
+    day: number;
+    fixed_current_pct: number;
+    adaptive_current_pct: number;
+    adaptive_agent_current_pct: number;
+    in_shock: boolean;
+  }>;
+  working_capital_dist: Array<{
+    bucket: string;
+    fixed_count: number;
+    adaptive_count: number;
+  }>;
+  lender_loss_comparison: Array<{
+    mode: string;
+    recovery_pct: number;
+    loss_pct: number;
+    avg_interest_inr: number;
+  }>;
+  lead_time_dist: Array<{
+    days_before: string;
+    alerts: number;
+  }>;
+  fairness_gaps: Array<{
+    dimension: string;
+    group: string;
+    approval_rate_pct: number;
+    avg_limit_inr: number;
+    gap_vs_mean_pts: number;
+    within_threshold: boolean;
+  }>;
+}
