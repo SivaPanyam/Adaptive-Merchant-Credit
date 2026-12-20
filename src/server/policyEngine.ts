@@ -1,12 +1,24 @@
 import fs from 'fs';
 import path from 'path';
 import * as yaml from 'js-yaml';
-import type { CollectionConfig, CollectionMode, CreditLine, EconomicsConfig, LineStatus, PolicyConfig, RiskBand } from '../shared/types.ts';
+import type {
+  ClosedDayRecord,
+  CollectionConfig,
+  CollectionMode,
+  CreditLine,
+  EconomicsConfig,
+  LineStatus,
+  PolicyConfig,
+  RiskBand,
+  SettlementDaily,
+  UnderwritingConfig,
+  WelfareConfig,
+} from '../shared/types.ts';
 import { PolicyConfigZodSchema } from './validation.ts';
 
 const POLICY_FILE_PATH = path.resolve(process.cwd(), 'config/policy.yaml');
 
-export const POLICY_SCHEMA_VERSION = 3;
+export const POLICY_SCHEMA_VERSION = 4;
 
 export type PolicySchemaErrorCode =
   | 'POLICY_SCHEMA_INVALID'
@@ -63,6 +75,19 @@ function getDefaultCollection(): { collection_mode: CollectionMode; collection: 
   return {
     collection_mode: tpl.collection_mode,
     collection: structuredClone(tpl.collection),
+  };
+}
+
+function getDefaultWelfareAndUnderwriting(): {
+  underwriting: UnderwritingConfig;
+  welfare: WelfareConfig;
+  leakage: PolicyConfig['leakage'];
+} {
+  const tpl = getDefaultPolicyTemplate();
+  return {
+    underwriting: structuredClone(tpl.underwriting),
+    welfare: structuredClone(tpl.welfare),
+    leakage: structuredClone(tpl.leakage),
   };
 }
 
@@ -154,6 +179,41 @@ export function migrateAndValidatePolicy(
       }
     }
 
+    // v3 -> v4 (inject default underwriting + welfare only when undefined; never silently lower bands.D.apr)
+    if (fromVersion <= 3) {
+      try {
+        const defaults = getDefaultWelfareAndUnderwriting();
+        if (candidate.underwriting === undefined) {
+          candidate.underwriting = defaults.underwriting;
+        }
+        if (candidate.welfare === undefined) {
+          candidate.welfare = defaults.welfare;
+        }
+        if (
+          candidate.leakage &&
+          typeof candidate.leakage === 'object' &&
+          !Array.isArray(candidate.leakage) &&
+          defaults.leakage
+        ) {
+          const lk = candidate.leakage as Record<string, unknown>;
+          if (lk.fast_window_days === undefined) lk.fast_window_days = defaults.leakage.fast_window_days;
+          if (lk.fast_retained_threshold_pct === undefined) {
+            lk.fast_retained_threshold_pct = defaults.leakage.fast_retained_threshold_pct;
+          }
+          if (lk.fast_aa_gap_ratio === undefined) lk.fast_aa_gap_ratio = defaults.leakage.fast_aa_gap_ratio;
+          if (lk.early_mandate_sweep_enabled === undefined) {
+            lk.early_mandate_sweep_enabled = defaults.leakage.early_mandate_sweep_enabled;
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new PolicySchemaError(
+          'POLICY_MIGRATION_FAILED',
+          `Failed migrating policy v3 -> v${POLICY_SCHEMA_VERSION}: ${msg}`
+        );
+      }
+    }
+
     candidate.schema_version = POLICY_SCHEMA_VERSION;
     const policy = validatePolicyConfig(
       candidate,
@@ -229,6 +289,153 @@ export function mapPdToBand(pd: number, policy: PolicyConfig): RiskBand {
   return 'E';
 }
 
+export interface RevenueTrendGateResult {
+  action: 'pass' | 'step_down' | 'decline';
+  trend_pct: number;
+  recent_14d_pct: number;
+  recovered: boolean;
+  cover_multiplier: number;
+  requires_manual_review: boolean;
+  reason: string;
+}
+
+const DEFAULT_UNDERWRITING_CFG: UnderwritingConfig = {
+  trend_gate_enabled: true,
+  min_history_days: 60,
+  lookback_days: 90,
+  recent_window_days: 30,
+  trend_stepdown_pct: -0.10,
+  trend_decline_pct: -0.22,
+  stepdown_cover_multiplier: 0.5,
+  recovery_check_days: 7,
+};
+
+function avgNums(xs: number[]): number {
+  if (xs.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < xs.length; i++) sum += xs[i];
+  return sum / xs.length;
+}
+
+export function evaluateRevenueTrendFromDailyNets(
+  dailyNets: number[],
+  underwriting: UnderwritingConfig = DEFAULT_UNDERWRITING_CFG
+): RevenueTrendGateResult {
+  if (!underwriting.trend_gate_enabled) {
+    return {
+      action: 'pass',
+      trend_pct: 0,
+      recent_14d_pct: 0,
+      recovered: false,
+      cover_multiplier: 1,
+      requires_manual_review: false,
+      reason: 'trend_gate_disabled',
+    };
+  }
+
+  const window = dailyNets.slice(-underwriting.lookback_days);
+  if (window.length < underwriting.min_history_days) {
+    return {
+      action: 'pass',
+      trend_pct: 0,
+      recent_14d_pct: 0,
+      recovered: false,
+      cover_multiplier: 1,
+      requires_manual_review: false,
+      reason: 'thin_history',
+    };
+  }
+
+  const recentLen = Math.min(underwriting.recent_window_days, Math.floor(window.length / 2));
+  const prior = window.slice(0, window.length - recentLen);
+  const recent = window.slice(-recentLen);
+  const priorMean = avgNums(prior);
+  if (priorMean <= 0) {
+    return {
+      action: 'pass',
+      trend_pct: 0,
+      recent_14d_pct: 0,
+      recovered: false,
+      cover_multiplier: 1,
+      requires_manual_review: false,
+      reason: 'zero_prior_baseline',
+    };
+  }
+
+  const recentMean = avgNums(recent);
+  const trendPct = Number(((recentMean - priorMean) / priorMean).toFixed(4));
+
+  const recent14 = window.slice(-Math.min(14, window.length));
+  const recent14Pct = Number(((avgNums(recent14) - priorMean) / priorMean).toFixed(4));
+
+  const recDays = Math.min(underwriting.recovery_check_days, window.length);
+  const recentRec = window.slice(-recDays);
+  const last5 = window.slice(-Math.min(5, window.length));
+  const recovered =
+    avgNums(recentRec) >= priorMean * 0.88 || avgNums(last5) >= priorMean * 0.88;
+
+  if (!recovered) {
+    if (
+      trendPct <= underwriting.trend_decline_pct &&
+      recent14Pct <= underwriting.trend_decline_pct
+    ) {
+      return {
+        action: 'decline',
+        trend_pct: trendPct,
+        recent_14d_pct: recent14Pct,
+        recovered: false,
+        cover_multiplier: 0,
+        requires_manual_review: false,
+        reason: 'declining_revenue_trend',
+      };
+    }
+
+    if (
+      trendPct <= underwriting.trend_stepdown_pct &&
+      recent14Pct <= underwriting.trend_stepdown_pct
+    ) {
+      return {
+        action: 'step_down',
+        trend_pct: trendPct,
+        recent_14d_pct: recent14Pct,
+        recovered: false,
+        cover_multiplier: underwriting.stepdown_cover_multiplier,
+        requires_manual_review: true,
+        reason: 'moderate_revenue_decline_stepdown',
+      };
+    }
+  }
+
+  return {
+    action: 'pass',
+    trend_pct: trendPct,
+    recent_14d_pct: recent14Pct,
+    recovered,
+    cover_multiplier: 1,
+    requires_manual_review: false,
+    reason: recovered ? 'recovered_near_baseline' : 'healthy_trend',
+  };
+}
+
+export function evaluateRevenueTrendGate(params: {
+  merchantId: string;
+  asOfDate: string;
+  settlements: SettlementDaily[];
+  closedDays: ClosedDayRecord[];
+  policy: PolicyConfig;
+}): RevenueTrendGateResult {
+  const { merchantId, asOfDate, settlements, closedDays, policy } = params;
+  const isClosed = (d: string) =>
+    closedDays.some((c) => c.merchant_id === merchantId && d >= c.start_date && d <= c.end_date);
+
+  const openNets = settlements
+    .filter((s) => s.date <= asOfDate && !isClosed(s.date))
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((s) => s.net_settlement);
+
+  return evaluateRevenueTrendFromDailyNets(openNets, policy.underwriting);
+}
+
 export function computeLimitFormula(params: {
   baselineDailyPaise: number;
   seasonFactorRaw: number;
@@ -240,9 +447,10 @@ export function computeLimitFormula(params: {
   policy: PolicyConfig;
   existingLine?: CreditLine;
   hasOpenStress?: boolean;
+  trendGate?: RevenueTrendGateResult;
 }): {
   eligible: boolean;
-  declineReason?: 'short_history' | 'high_risk_band' | 'fraud_hold';
+  declineReason?: 'short_history' | 'high_risk_band' | 'fraud_hold' | 'declining_revenue_trend';
   seasonFactor: number;
   rawLimit: number;
   tierCap: number;
@@ -260,6 +468,7 @@ export function computeLimitFormula(params: {
     policy,
     existingLine,
     hasOpenStress,
+    trendGate,
   } = params;
 
   const seasonFactor = Math.max(0.7, Math.min(1.3, Number(seasonFactorRaw.toFixed(3))));
@@ -288,6 +497,18 @@ export function computeLimitFormula(params: {
     };
   }
 
+  if (trendGate?.action === 'decline') {
+    return {
+      eligible: false,
+      declineReason: 'declining_revenue_trend',
+      seasonFactor,
+      rawLimit: 0,
+      tierCap: policy.limits.tier1_cap,
+      finalLimit: 0,
+      requiresManualReview: false,
+    };
+  }
+
   if (band === 'E') {
     return {
       eligible: false,
@@ -300,7 +521,8 @@ export function computeLimitFormula(params: {
     };
   }
 
-  const coverDays = policy.bands[band].cover_days;
+  const coverMultiplier = trendGate?.action === 'step_down' ? trendGate.cover_multiplier : 1;
+  const coverDays = policy.bands[band].cover_days * coverMultiplier;
   const rawLimit = Math.floor(baselineDailyPaise * seasonFactor * coverDays);
 
   let tierCap =
@@ -331,7 +553,10 @@ export function computeLimitFormula(params: {
     tierCap,
     finalLimit,
     requiresManualReview:
-      band === 'D' || finalLimit > policy.limits.tier2_cap || fraudScore >= policy.fraud.cap_threshold,
+      band === 'D' ||
+      finalLimit > policy.limits.tier2_cap ||
+      fraudScore >= policy.fraud.cap_threshold ||
+      trendGate?.action === 'step_down',
   };
 }
 

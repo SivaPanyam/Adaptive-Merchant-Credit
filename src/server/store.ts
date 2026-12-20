@@ -52,6 +52,7 @@ import {
 } from './mandateEngine.ts';
 import {
   applyPolicyLineTransition,
+  evaluateRevenueTrendGate,
   loadDefaultPolicyYaml,
   parsePolicyYaml,
   PolicySchemaError,
@@ -1650,6 +1651,14 @@ export class AdaptiveCreditStore {
     const hasOpenStress = this.stressEvents.some(
       (s) => s.merchant_id === merchantId && s.state !== 'resolved' && s.level !== 'none'
     );
+    const closedList = this.closedDays.filter((c) => c.merchant_id === merchantId);
+    const trendGate = evaluateRevenueTrendGate({
+      merchantId,
+      asOfDate,
+      settlements: daily,
+      closedDays: closedList,
+      policy: this.activePolicy,
+    });
     const features = buildFeatureVector(
       merchant,
       daily,
@@ -1666,6 +1675,7 @@ export class AdaptiveCreditStore {
       model: this.riskModel,
       existingLine,
       hasOpenStress,
+      trendGate,
     });
 
     const traceId = newTraceId();
@@ -1704,7 +1714,6 @@ export class AdaptiveCreditStore {
         : 'active';
 
     // P3: Check Settlement Leakage & Rate Step-down eligibility (-200 bps if retained share >= 85%)
-    const closedList = this.closedDays.filter((c) => c.merchant_id === merchantId);
     const leakage = analyzeSettlementLeakage({
       merchantId,
       asOfDate,

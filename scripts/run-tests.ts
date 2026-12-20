@@ -16,6 +16,7 @@ const TEST_FILES = [
   'tests/wp18.ports.test.ts',
   'tests/wpH.hygiene.test.ts',
   'tests/wp19.sweep.test.ts',
+  'tests/wp9b.welfare.test.ts',
 ];
 
 function main() {

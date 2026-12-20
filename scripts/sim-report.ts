@@ -39,10 +39,12 @@ function main() {
 
   const leakRow = scenarioResults.find((r) => r.scenario === 'strategic_leakage');
   const sw = mixedSample.sweep_metrics;
+  const agentEcon = mixedSample.unit_economics[2];
   lines.push(
     '',
-    '### Settle-Then-Sweep Mechanics Summary (`mixed_shock` 500-merchant sample)',
+    '### Settle-Then-Sweep, Welfare & Gate Telemetry (`mixed_shock` 500-merchant sample)',
     `- Collection mode: \`${sw?.collection_mode ?? policy.collection_mode}\` · Notices: ${sw?.total_notices ?? 0} · Debit attempts: ${sw?.total_attempts ?? 0} · Collected: ${sw?.collected_count ?? 0} · Failed: ${sw?.failed_count ?? 0} (${sw?.failure_rate_pct ?? 0}%, drain failures: ${sw?.drain_failures ?? 0}) · Retried: ${sw?.retried_count ?? 0} · Cap-hit days: ${sw?.cap_hit_days ?? 0} · Avg lag: ${sw?.avg_lag_hours ?? 0}h.`,
+    `- Welfare & Gates: Underwriting declined=${mixedSample.summary.underwriting_declined_count}, stepped down=${mixedSample.summary.underwriting_stepped_down_count}; Fast leakage triggers=${mixedSample.summary.fast_leakage_triggers}, avg lag=${mixedSample.summary.avg_leakage_detection_lag_days}d; Adaptive+Agent Cost Share=${agentEcon.cost_of_credit_share_pct}% (P90=${agentEcon.p90_cost_of_credit_share_pct}%), Effective All-In APR=${agentEcon.effective_all_in_apr_pct}%, Buffer Depleted=${agentEcon.merchant_buffer_depleted_pct}% (vs Fixed ${mixedSample.unit_economics[0].merchant_buffer_depleted_pct}%).`,
     '',
     '### Honest Failure Mode Observation',
     `- Under **\`strategic_leakage\`** (62% of merchants divert 92% of retail sales off primary QR while draining bank cash before sweeps), Fixed (\`₹${(leakRow?.fixed_cm_mean ?? 0).toLocaleString('en-IN')}\` CM, \`${leakRow?.fixed_loss_mean_pct ?? 0}%\` loss) vs Adaptive+Agent (\`₹${(leakRow?.adaptive_agent_cm_mean ?? 0).toLocaleString('en-IN')}\` CM, \`${leakRow?.adaptive_agent_loss_mean_pct ?? 0}%\` loss).`,
@@ -60,6 +62,22 @@ function main() {
       `| ${s.label} | ₹${s.fixed_cm_inr.toLocaleString('en-IN')} | ₹${s.adaptive_agent_cm_inr.toLocaleString('en-IN')} | ${s.fixed_loss_pct}% | ${s.adaptive_agent_loss_pct}% | ₹${s.fixed_npv_inr.toLocaleString('en-IN')} | ₹${s.adaptive_agent_npv_inr.toLocaleString('en-IN')} | ${s.missed_days_reduction_pct}% |`
     );
   }
+
+  const postDrawOnlySample = runCreditBehaviourSimulation(
+    {
+      shock_depth_pct: 65,
+      shock_length_days: 7,
+      merchant_count: Math.min(2000, merchantCount),
+      geo_correlation: 0.35,
+      seed: 4299,
+      scenario: 'mixed_shock',
+      pre_draw_decline_onset_mode: 'post_draw_only',
+    },
+    policy
+  );
+  lines.push(
+    `| Post-draw-only decline onset (\`post_draw_only\`) | ₹${postDrawOnlySample.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${postDrawOnlySample.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${postDrawOnlySample.summary.fixed_credit_loss_pct}% | ${postDrawOnlySample.summary.adaptive_agent_credit_loss_pct}% | ₹${postDrawOnlySample.summary.fixed_lender_npv_inr.toLocaleString('en-IN')} | ₹${postDrawOnlySample.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')} | ${postDrawOnlySample.summary.missed_days_reduction_pct}% |`
+  );
 
   lines.push('');
 

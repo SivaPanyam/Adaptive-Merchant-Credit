@@ -15,7 +15,9 @@ import { AdaptiveCreditStore, newId } from '../src/server/store.ts';
 function stripEconomicsFromYaml(rawYaml: string): string {
   return rawYaml
     .replace(/^schema_version:\s*\d+\r?\n/m, '')
-    .replace(/\r?\neconomics:[\s\S]*?(?=\r?\n[a-z_]+:|\s*$)/, '');
+    .replace(/\r?\neconomics:[\s\S]*?(?=\r?\n[a-z_]+:|\s*$)/, '')
+    .replace(/\r?\nunderwriting:[\s\S]*?(?=\r?\n[a-z_]+:|\s*$)/, '')
+    .replace(/\r?\nwelfare:[\s\S]*?(?=\r?\n[a-z_]+:|\s*$)/, '');
 }
 
 function createSeededTempDb(templateDbPath: string, tmpDir: string, name = 'test.db'): string {
@@ -32,7 +34,12 @@ function downgradeDbToLegacyV7(dbPath: string, mutatePolicy?: (policy: any, rawY
     };
     const activePolicy = JSON.parse(activeRow.value_json);
     delete activePolicy.economics;
+    delete activePolicy.underwriting;
+    delete activePolicy.welfare;
     delete activePolicy.schema_version;
+    if (activePolicy.bands?.D) {
+      activePolicy.bands.D.apr = 0.30;
+    }
 
     const polVerRows = db.prepare('SELECT id, version, status, data_json FROM policy_versions ORDER BY version').all() as Array<{
       id: string;
@@ -131,7 +138,7 @@ async function main() {
           defaultPolicy.economics,
           'Migrated activePolicy.economics must equal default economics'
         );
-        assert.equal(s1.activePolicy.schema_version, 3, 'Migrated activePolicy.schema_version must be 3');
+        assert.equal(s1.activePolicy.schema_version, 4, 'Migrated activePolicy.schema_version must be 4');
         assert.equal(s1.activePolicy.collection_mode, 'settle_then_sweep');
         assert.deepEqual(s1.activePolicy.collection, defaultPolicy.collection);
 
@@ -175,7 +182,7 @@ async function main() {
           );
           assert.equal(storeVer, 9);
           assert.equal(storeVer, SQLITE_STORE_SCHEMA_VERSION);
-          assert.equal(polVer, 3);
+          assert.equal(polVer, 4);
         } finally {
           rawDb.close();
         }
@@ -216,17 +223,82 @@ async function main() {
 
       const migratedV2 = new AdaptiveCreditStore(true, dbPathV2);
       try {
-        assert.equal(migratedV2.activePolicy.schema_version, 3);
+        assert.equal(migratedV2.activePolicy.schema_version, 4);
         assert.equal(migratedV2.activePolicy.collection_mode, 'settle_then_sweep');
         assert.deepEqual(migratedV2.activePolicy.collection, defaultPolicy.collection);
         assert.equal(
           'mandate_recovery_rate_on_leakage' in migratedV2.activePolicy.economics,
           false,
-          'v2 -> v3 migration must strip mandate_recovery_rate_on_leakage'
+          'v2 -> v4 migration must strip mandate_recovery_rate_on_leakage'
         );
       } finally {
         migratedV2.close();
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2b. v3 (bands.D.apr: 0.30) -> v4 clean migration AND v3 (bands.D.apr: 0.32) -> v4 fail-fast PolicySchemaError
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amc-wph-v3-v4-'));
+    try {
+      const dbPathV3Clean = createSeededTempDb(templateDbPath, tmpDir, 'legacy-v3-clean.db');
+      {
+        const db = new Database(dbPathV3Clean);
+        try {
+          const row = db.prepare('SELECT value_json FROM meta_kv WHERE key = ?').get('active_policy') as {
+            value_json: string;
+          };
+          const pol = JSON.parse(row.value_json);
+          pol.schema_version = 3;
+          pol.bands.D.apr = 0.30;
+          delete pol.underwriting;
+          delete pol.welfare;
+          db.prepare('UPDATE meta_kv SET value_json = ? WHERE key = ?').run(JSON.stringify(pol), 'active_policy');
+          db.prepare('UPDATE meta_kv SET value_json = ? WHERE key = ?').run(JSON.stringify(9), 'store_schema_version');
+          db.prepare(
+            'INSERT INTO meta_kv (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+          ).run('policy_schema_version', JSON.stringify(3), new Date().toISOString());
+        } finally {
+          db.close();
+        }
+      }
+      const migratedV3 = new AdaptiveCreditStore(true, dbPathV3Clean);
+      try {
+        assert.equal(migratedV3.activePolicy.schema_version, 4);
+        assert.deepEqual(migratedV3.activePolicy.underwriting, defaultPolicy.underwriting);
+        assert.deepEqual(migratedV3.activePolicy.welfare, defaultPolicy.welfare);
+      } finally {
+        migratedV3.close();
+      }
+
+      const dbPathV3HighApr = createSeededTempDb(templateDbPath, tmpDir, 'legacy-v3-high-apr.db');
+      {
+        const db = new Database(dbPathV3HighApr);
+        try {
+          const row = db.prepare('SELECT value_json FROM meta_kv WHERE key = ?').get('active_policy') as {
+            value_json: string;
+          };
+          const pol = JSON.parse(row.value_json);
+          pol.schema_version = 3;
+          pol.bands.D.apr = 0.32;
+          delete pol.underwriting;
+          delete pol.welfare;
+          db.prepare('UPDATE meta_kv SET value_json = ? WHERE key = ?').run(JSON.stringify(pol), 'active_policy');
+          db.prepare('UPDATE meta_kv SET value_json = ? WHERE key = ?').run(JSON.stringify(9), 'store_schema_version');
+          db.prepare(
+            'INSERT INTO meta_kv (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+          ).run('policy_schema_version', JSON.stringify(3), new Date().toISOString());
+        } finally {
+          db.close();
+        }
+      }
+      assert.throws(
+        () => new AdaptiveCreditStore(true, dbPathV3HighApr),
+        (err: unknown) => err instanceof PolicySchemaError && err.code === 'POLICY_SCHEMA_INVALID',
+        'v3 (bands.D.apr: 0.32) -> v4 migration must fail fast instead of silently lowering bands.D.apr'
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

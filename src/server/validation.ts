@@ -186,6 +186,9 @@ export const SimulateSchema = z
     buffer_days: z.number().min(0.5).max(7).optional(),
     operating_cost_ratio: z.number().min(0.45).max(0.9).optional(),
     short_pay_fraction: z.number().min(0).max(0.6).optional(),
+    enable_underwriting_trend_gate: z.boolean().default(true).optional(),
+    enable_fast_leakage_fallback: z.boolean().default(true).optional(),
+    pre_draw_decline_onset_mode: z.enum(['staggered', 'post_draw_only']).default('staggered').optional(),
     pricing_override: z
       .object({
         apr: z.number().gte(0.05).lte(0.45).optional(),
@@ -283,11 +286,36 @@ export const PolicyConfigZodSchema = z
         moderate_threshold: z.number().int().min(15).max(55).default(32),
         high_threshold: z.number().int().min(40).max(90).default(60),
         stepdown_bps: z.number().int().min(50).max(500).default(200),
+        fast_window_days: z.number().int().min(2).max(10).default(3),
+        fast_retained_threshold_pct: z.number().min(10).max(80).default(45),
+        fast_aa_gap_ratio: z.number().min(0.15).max(0.95).default(0.45),
+        early_mandate_sweep_enabled: z.boolean().default(true),
       })
+      .strict()
       .refine((l) => Math.abs(l.blend_expected_weight + l.blend_aa_weight - 1) < 0.01, {
         message: 'leakage blend weights must sum to 1.0',
       })
       .optional(),
+    underwriting: z
+      .object({
+        trend_gate_enabled: z.boolean(),
+        min_history_days: z.number().int().min(30).max(180),
+        lookback_days: z.number().int().min(45).max(180),
+        recent_window_days: z.number().int().min(7).max(60),
+        trend_stepdown_pct: z.number().min(-0.5).lt(0),
+        trend_decline_pct: z.number().min(-0.8).lt(0),
+        stepdown_cover_multiplier: z.number().gt(0).lte(1),
+        recovery_check_days: z.number().int().min(3).max(14),
+      })
+      .strict(),
+    welfare: z
+      .object({
+        max_apr_cap: z.number().gt(0.05).lte(0.45),
+        max_cost_of_credit_share_pct: z.number().gt(0).lte(0.25),
+        max_repayment_share: z.number().gt(0).lte(0.35),
+        max_buffer_depleted_pct: z.number().gt(0).lte(100),
+      })
+      .strict(),
     dlg_cap_percent: z.number().min(1).max(15),
     collection_mode: CollectionModeEnum,
     collection: CollectionConfigSchema,
@@ -353,4 +381,19 @@ export const PolicyConfigZodSchema = z
   })
   .refine((p) => p.bands.A.apr >= p.economics.cost_of_funds_annual, {
     message: 'Lowest active band APR (bands.A.apr) must cover economics.cost_of_funds_annual',
+  })
+  .refine((p) => p.bands.D.apr <= p.welfare.max_apr_cap, {
+    message: 'bands.D.apr must not exceed welfare.max_apr_cap',
+  })
+  .refine((p) => p.bands.D.share <= p.welfare.max_repayment_share, {
+    message: 'bands.D.share must not exceed welfare.max_repayment_share',
+  })
+  .refine((p) => p.welfare.max_apr_cap >= p.economics.cost_of_funds_annual, {
+    message: 'welfare.max_apr_cap must cover economics.cost_of_funds_annual',
+  })
+  .refine((p) => p.underwriting.trend_decline_pct < p.underwriting.trend_stepdown_pct, {
+    message: 'underwriting.trend_decline_pct must be strictly less than underwriting.trend_stepdown_pct',
+  })
+  .refine((p) => p.underwriting.recent_window_days < p.underwriting.lookback_days, {
+    message: 'underwriting.recent_window_days must be less than underwriting.lookback_days',
   });

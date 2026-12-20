@@ -675,12 +675,14 @@ export async function runAllAcceptanceTests(): Promise<{
       hasFiniteCis &&
       ci.adaptive_agent_cm_inr[0] > ci.fixed_cm_inr[1] &&
       ci.adaptive_agent_loss_pct[1] <= 10;
+    const diffCi = ci.agent_vs_fixed_cm_diff_inr;
+    const diffStr = diffCi ? `; Paired ΔCM 95% CI [₹${diffCi[0].toLocaleString('en-IN')}, ₹${diffCi[1].toLocaleString('en-IN')}]` : '';
     results.push({
       id: 'SIM-G2',
       category: 'Security & Compliance',
       name: 'Unified-default Simulator: Adaptive+Agent contribution margin & loss rate gate (with 95% CIs)',
       passed,
-      details: `CM/merchant: Adaptive+Agent ₹${agentCm.toLocaleString('en-IN')} 95% CI [₹${ci.adaptive_agent_cm_inr[0].toLocaleString('en-IN')}, ₹${ci.adaptive_agent_cm_inr[1].toLocaleString('en-IN')}] vs Fixed ₹${fixedCm.toLocaleString('en-IN')} 95% CI [₹${ci.fixed_cm_inr[0].toLocaleString('en-IN')}, ₹${ci.fixed_cm_inr[1].toLocaleString('en-IN')}]; Loss rate: ${agentLoss}% 95% CI [${ci.adaptive_agent_loss_pct[0]}%, ${ci.adaptive_agent_loss_pct[1]}%] vs Fixed ${fixedLoss}%. (Info only — missed days delta: ${sim.summary.missed_days_reduction_pct}%).`,
+      details: `CM/merchant: Adaptive+Agent ₹${agentCm.toLocaleString('en-IN')} 95% CI [₹${ci.adaptive_agent_cm_inr[0].toLocaleString('en-IN')}, ₹${ci.adaptive_agent_cm_inr[1].toLocaleString('en-IN')}] vs Fixed ₹${fixedCm.toLocaleString('en-IN')} 95% CI [₹${ci.fixed_cm_inr[0].toLocaleString('en-IN')}, ₹${ci.fixed_cm_inr[1].toLocaleString('en-IN')}]${diffStr}; Loss rate: ${agentLoss}% 95% CI [${ci.adaptive_agent_loss_pct[0]}%, ${ci.adaptive_agent_loss_pct[1]}%] vs Fixed ${fixedLoss}%; Gate telemetry: declined=${sim.summary.underwriting_declined_count}, stepped_down=${sim.summary.underwriting_stepped_down_count}, avg_leak_lag_d=${sim.summary.avg_leakage_detection_lag_days}, cost_share_pct=${sim.summary.adaptive_agent_cost_of_credit_share_pct}%. (Info only — missed days delta: ${sim.summary.missed_days_reduction_pct}%).`,
     });
   }
 

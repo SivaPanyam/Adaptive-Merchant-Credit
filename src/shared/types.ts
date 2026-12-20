@@ -157,11 +157,35 @@ export interface PolicyConfig {
     moderate_threshold: number;
     high_threshold: number;
     stepdown_bps: number;
+    fast_window_days?: number;
+    fast_retained_threshold_pct?: number;
+    fast_aa_gap_ratio?: number;
+    early_mandate_sweep_enabled?: boolean;
   };
+  underwriting: UnderwritingConfig;
+  welfare: WelfareConfig;
   dlg_cap_percent: number;
   collection_mode: CollectionMode;
   collection: CollectionConfig;
   economics: EconomicsConfig;
+}
+
+export interface UnderwritingConfig {
+  trend_gate_enabled: boolean;
+  min_history_days: number;
+  lookback_days: number;
+  recent_window_days: number;
+  trend_stepdown_pct: number;
+  trend_decline_pct: number;
+  stepdown_cover_multiplier: number;
+  recovery_check_days: number;
+}
+
+export interface WelfareConfig {
+  max_apr_cap: number;
+  max_cost_of_credit_share_pct: number;
+  max_repayment_share: number;
+  max_buffer_depleted_pct: number;
 }
 
 export interface EconomicsConfig {
@@ -290,6 +314,7 @@ export type ReasonCodeKey =
   | 'low_active_days'
   | 'past_arrears'
   | 'fraud_hold'
+  | 'declining_revenue_trend'
   | 'strong_cashflow'
   | 'consistent_trading'
   | 'loyal_customers';
@@ -478,6 +503,10 @@ export interface LeakageAnalysis {
   mandate_type: 'UPI_AUTOPAY' | 'ENACH' | 'NONE';
   rate_stepdown_eligible: boolean;
   rate_stepdown_bps: number;
+  fast_leakage_detected?: boolean;
+  fast_retained_share_pct?: number;
+  fast_aa_sales_ratio?: number;
+  sweep_action?: 'none' | 'standard_mandate_fallback' | 'pre_authorized_daily_sweep';
 }
 
 export interface CaseRecord {
@@ -662,6 +691,9 @@ export interface SimulatorParams {
   buffer_days?: number;
   operating_cost_ratio?: number;
   short_pay_fraction?: number;
+  enable_underwriting_trend_gate?: boolean;
+  enable_fast_leakage_fallback?: boolean;
+  pre_draw_decline_onset_mode?: 'staggered' | 'post_draw_only';
   pricing_override?: {
     apr?: number;
     share?: number;
@@ -696,6 +728,12 @@ export interface ArmUnitEconomics {
   default_rate_pct: number;
   cure_rate_pct: number;
   recovery_pct: number;
+  avg_total_credit_cost_inr: number;
+  effective_all_in_apr_pct: number;
+  cost_of_credit_share_pct: number;
+  p90_cost_of_credit_share_pct: number;
+  merchant_buffer_depleted_pct: number;
+  declined_trend_count: number;
 }
 
 export interface SimulatorResult {
@@ -757,6 +795,12 @@ export interface SimulatorResult {
     stress_precision_pct: number;
     fixed_wc_days_avg?: number;
     adaptive_agent_wc_days_avg?: number;
+    underwriting_declined_count: number;
+    underwriting_stepped_down_count: number;
+    fast_leakage_triggers: number;
+    avg_leakage_detection_lag_days: number;
+    adaptive_agent_cost_of_credit_share_pct: number;
+    adaptive_agent_effective_apr_pct: number;
     confidence_intervals_95?: {
       fixed_npv_inr: [number, number];
       adaptive_npv_inr: [number, number];
@@ -767,6 +811,7 @@ export interface SimulatorResult {
       fixed_loss_pct: [number, number];
       adaptive_agent_loss_pct: [number, number];
       adaptive_agent_cure_pct: [number, number];
+      agent_vs_fixed_cm_diff_inr?: [number, number];
     };
   };
   unit_economics: ArmUnitEconomics[];

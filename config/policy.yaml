@@ -1,4 +1,4 @@
-schema_version: 3
+schema_version: 4
 version: 1
 region: IN
 lender_id: "LND_SURYAFIN_NBFC_01"
@@ -29,7 +29,7 @@ bands:
     pd_max: 0.20
     cover_days: 3
     share: 0.20
-    apr: 0.32
+    apr: 0.30
     action: "small-line-manual-review"
   E:
     pd_max: 1.00
@@ -83,6 +83,24 @@ leakage:
   moderate_threshold: 32
   high_threshold: 60
   stepdown_bps: 200
+  fast_window_days: 3
+  fast_retained_threshold_pct: 45
+  fast_aa_gap_ratio: 0.45
+  early_mandate_sweep_enabled: true
+underwriting:
+  trend_gate_enabled: true
+  min_history_days: 60
+  lookback_days: 90
+  recent_window_days: 30
+  trend_stepdown_pct: -0.10
+  trend_decline_pct: -0.22
+  stepdown_cover_multiplier: 0.5
+  recovery_check_days: 7
+welfare:
+  max_apr_cap: 0.30
+  max_cost_of_credit_share_pct: 0.08
+  max_repayment_share: 0.25
+  max_buffer_depleted_pct: 25
 dlg_cap_percent: 5
 collection_mode: settle_then_sweep # settle_then_sweep | deduct_at_source [CONFIRM: may not be permitted]
 collection:

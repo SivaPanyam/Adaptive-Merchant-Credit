@@ -6,7 +6,9 @@ import type {
   SimulatorResult,
   SimulatorScenario,
 } from '../shared/types.ts';
+import { detectFastLeakageFromDailyNets } from './leakageDetector.ts';
 import { applyCollectedPayment, computeDailyRepaymentStep } from './ledgerEngine.ts';
+import { evaluateRevenueTrendFromDailyNets, type RevenueTrendGateResult } from './policyEngine.ts';
 
 function mulberry32(seed: number) {
   let a = seed >>> 0;
@@ -63,6 +65,12 @@ interface ArmAccum {
   cmArr: number[];
   lossArr: number[];
   wcArr: number[];
+  declinedTrendCount: number;
+  fundedCount: number;
+  bufferDepletedCount: number;
+  totalCreditCostArr: number[];
+  effectiveAprArr: number[];
+  costShareArr: number[];
 }
 
 function createArmAccum(): ArmAccum {
@@ -85,7 +93,20 @@ function createArmAccum(): ArmAccum {
     cmArr: [],
     lossArr: [],
     wcArr: [],
+    declinedTrendCount: 0,
+    fundedCount: 0,
+    bufferDepletedCount: 0,
+    totalCreditCostArr: [],
+    effectiveAprArr: [],
+    costShareArr: [],
   };
+}
+
+function percentile90(arr: number[]): number {
+  if (arr.length === 0) return 0;
+  const sorted = [...arr].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.floor(0.9 * (sorted.length - 1)));
+  return Number(sorted[idx].toFixed(2));
 }
 
 function finalizeMerchantCm(params: {
@@ -103,6 +124,9 @@ function finalizeMerchantCm(params: {
   isDefaultedOrMaturedUnpaid: boolean;
   npvPaise: number;
   wcDays: number;
+  principalDaysSum: number;
+  netIncomeOverHorizonPaise: number;
+  bufferDepleted: boolean;
 }) {
   const {
     acc,
@@ -119,6 +143,9 @@ function finalizeMerchantCm(params: {
     isDefaultedOrMaturedUnpaid,
     npvPaise,
     wcDays,
+    principalDaysSum,
+    netIncomeOverHorizonPaise,
+    bufferDepleted,
   } = params;
 
   const platformSharePaise = Math.round((interestPaise + feePaise) * platformFeeSharePct);
@@ -146,6 +173,19 @@ function finalizeMerchantCm(params: {
   acc.cmArr.push(Math.round(cmPaise / 100));
   acc.lossArr.push((creditLossPaise / Math.max(1, principalStart)) * 100);
   acc.wcArr.push(wcDays);
+
+  const totalCreditCostPaise = interestPaise + feePaise;
+  acc.fundedCount += 1;
+  if (bufferDepleted) acc.bufferDepletedCount += 1;
+  acc.totalCreditCostArr.push(Math.round(totalCreditCostPaise / 100));
+  acc.effectiveAprArr.push(
+    principalDaysSum > 0
+      ? Number((((totalCreditCostPaise / principalDaysSum) * 365) * 100).toFixed(2))
+      : 0
+  );
+  acc.costShareArr.push(
+    Number(((totalCreditCostPaise / Math.max(1, netIncomeOverHorizonPaise)) * 100).toFixed(2))
+  );
 }
 
 export function runCreditBehaviourSimulation(
@@ -155,10 +195,18 @@ export function runCreditBehaviourSimulation(
   const rng = mulberry32(params.seed || 42);
   const N = Math.max(40, Math.min(2000, params.merchant_count || 200));
   const scenario: SimulatorScenario = params.scenario ?? 'mixed_shock';
+  const enableUnderwritingTrendGate = params.enable_underwriting_trend_gate ?? true;
+  const enableFastLeakageFallback = params.enable_fast_leakage_fallback ?? true;
+  const preDrawOnsetMode = params.pre_draw_decline_onset_mode ?? 'staggered';
   const econ = policy.economics;
   if (!econ) {
     throw new Error('Invalid PolicyConfig: missing required economics block (expected policy schema v2).');
   }
+
+  let underwritingDeclinedCount = 0;
+  let underwritingSteppedDownCount = 0;
+  let fastLeakageTriggers = 0;
+  const leakageDetectionLags: number[] = [];
 
   // Read pricing & collection mechanics from policy (with optional sweep overrides for pricing:search)
   const baseApr = params.pricing_override?.apr ?? policy.bands.B.apr;
@@ -271,9 +319,7 @@ export function runCreditBehaviourSimulation(
     const clusterIdx = m % 4;
     const baseDaily = Math.round((2500 + rng() * 5500) * 100);
     const volatility = 0.22 + rng() * 0.24;
-    const principalStart = Math.max(100_000, Math.round(baseDaily * baseCoverDays * (0.8 + rng() * 0.4)));
-    const feePaise = Math.round(principalStart * originationFeePct);
-    const fixedDailyInstalment = Math.ceil((principalStart * (1 + (baseApr * fixedTermDays) / 365)) / fixedTermDays);
+    const principalSpread = 0.8 + rng() * 0.4;
 
     const merchantHitByShock =
       scenario === 'strategic_leakage'
@@ -290,6 +336,63 @@ export function runCreditBehaviourSimulation(
     // Realistic idiosyncratic business-closure hazard (e.g. illness, lease loss, fraud) independent of repayment arm
     const exogenousFailureDay = rng() < 0.035 ? 25 + Math.floor(rng() * (horizonDays - 35)) : -1;
 
+    // Generate 90d pre-draw sales history using derived per-merchant RNG so post-draw RNG stays untouched
+    const preRng = mulberry32((params.seed || 42) + 9001 + m * 31);
+    const preDrawDeclineDays =
+      structuralDecline && preDrawOnsetMode === 'staggered'
+        ? preRng() < 0.78
+          ? 35 + Math.floor(preRng() * 36)
+          : 0
+        : 0;
+    const preDrawSalesPath: number[] = [];
+    for (let p = 0; p < 90; p++) {
+      const wdFactor = p % 7 === 0 ? 0.65 : p % 7 === 6 ? 1.18 : 1.0;
+      const noise = 1 + (preRng() - 0.5) * 2 * volatility;
+      const daysIntoDecline = preDrawDeclineDays > 0 ? p - (90 - preDrawDeclineDays) : -1;
+      const preDeclineFactor = daysIntoDecline >= 0 ? Math.max(0.32, 1 - daysIntoDecline * 0.0085) : 1.0;
+      preDrawSalesPath.push(Math.max(0, Math.round(baseDaily * wdFactor * noise * preDeclineFactor)));
+    }
+
+    const trendGate: RevenueTrendGateResult = enableUnderwritingTrendGate
+      ? evaluateRevenueTrendFromDailyNets(preDrawSalesPath, policy.underwriting)
+      : {
+          action: 'pass',
+          trend_pct: 0,
+          recent_14d_pct: 0,
+          recovered: false,
+          cover_multiplier: 1,
+          requires_manual_review: false,
+          reason: 'trend_gate_disabled',
+        };
+
+    if (trendGate.action === 'decline') {
+      underwritingDeclinedCount += 1;
+      for (const acc of [fixed, adapt, agent]) {
+        acc.declinedTrendCount += 1;
+        acc.cmArr.push(0);
+        acc.npvArr.push(0);
+      }
+      continue;
+    }
+
+    const effectiveCoverDays =
+      trendGate.action === 'step_down'
+        ? Math.max(1, Math.round(baseCoverDays * trendGate.cover_multiplier))
+        : baseCoverDays;
+    if (trendGate.action === 'step_down') {
+      underwritingSteppedDownCount += 1;
+    }
+
+    const principalStart = Math.max(100_000, Math.round(baseDaily * effectiveCoverDays * principalSpread));
+    const feePaise = Math.round(principalStart * originationFeePct);
+    const merchantFixedTermDays = Math.max(
+      30,
+      Math.min(horizonDays - 15, Math.round(effectiveCoverDays * 4.5))
+    );
+    const fixedDailyInstalment = Math.ceil(
+      (principalStart * (1 + (baseApr * merchantFixedTermDays) / 365)) / merchantFixedTermDays
+    );
+
     if (merchantHitByShock) shockedTotal += 1;
 
     const totalSalesPath: number[] = [];
@@ -304,7 +407,9 @@ export function runCreditBehaviourSimulation(
       } else if (merchantHitByShock && d >= shockStartDay + shockLen && d < shockStartDay + shockLen + 7) {
         shockFactor = 0.65 + ((d - (shockStartDay + shockLen)) / 7) * 0.35;
       }
-      const declineFactor = structuralDecline ? Math.max(0.32, 1 - d * 0.0085) : 1.0;
+      const declineFactor = structuralDecline
+        ? Math.max(0.32, 1 - (preDrawDeclineDays + d) * 0.0085)
+        : 1.0;
       let economicNet = Math.max(0, Math.round(baseDaily * wdFactor * noise * shockFactor * declineFactor));
       if (exogenousFailureDay >= 0 && d >= exogenousFailureDay) {
         economicNet = 0;
@@ -324,6 +429,10 @@ export function runCreditBehaviourSimulation(
       qrSalesPath.push(qrNet);
     }
 
+    const totalGrossSalesHorizon = totalSalesPath.reduce((a, b) => a + b, 0);
+    const totalOpCostHorizon = Math.round(baseDaily * opCostRatio) * horizonDays;
+    const netIncomeOverHorizonPaise = Math.max(baseDaily * 5, totalGrossSalesHorizon - totalOpCostHorizon);
+
     // --- 1. Fixed Daily Instalment (respects active collection_mode) ---
     let fPrin = principalStart;
     let fInt = 0;
@@ -337,11 +446,14 @@ export function runCreditBehaviourSimulation(
     let fInterestPaid = 0;
     let fCof = 0;
     let fAttempts = 0;
+    let fPrincipalDaysSum = 0;
+    let fBufferDepleted = false;
     const fQueue: PendingSweepItem[] = [];
     fixed.disbursed += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
       if (fPrin + fInt > 0 && !fDefaulted) {
+        fPrincipalDaysSum += fPrin;
         fCof += (fPrin * costOfFundsAnnual) / 365;
         const dailyInt = Math.round((fPrin * baseApr) / 365);
         fInt += dailyInt;
@@ -445,6 +557,9 @@ export function runCreditBehaviourSimulation(
           }
         }
 
+        if (fWorkingCap <= 0 && fPrin + fInt > 0) {
+          fBufferDepleted = true;
+        }
         if (fConsecMissed >= UNIFIED_CONSEC_DEFAULT || fArrearsDays >= UNIFIED_CUMUL_DEFAULT) {
           fDefaulted = true;
           fDefaultDay = d;
@@ -472,6 +587,9 @@ export function runCreditBehaviourSimulation(
       isDefaultedOrMaturedUnpaid: fDefaulted || fMaturedUnpaid,
       npvPaise: fNpv,
       wcDays: fWcDays,
+      principalDaysSum: fPrincipalDaysSum,
+      netIncomeOverHorizonPaise,
+      bufferDepleted: fBufferDepleted,
     });
     const fBucket = wcBuckets.find((b) => fWcDays >= b.min && fWcDays < b.max) ?? wcBuckets[wcBuckets.length - 1];
     fBucket.fixed += 1;
@@ -490,11 +608,14 @@ export function runCreditBehaviourSimulation(
     let aInterestPaid = 0;
     let aCof = 0;
     let aAttempts = 0;
+    let aPrincipalDaysSum = 0;
+    let aBufferDepleted = false;
     const aQueue: PendingSweepItem[] = [];
     adapt.disbursed += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
       if (aPrin + aInt > 0 && !aDefaulted) {
+        aPrincipalDaysSum += aPrin;
         aCof += (aPrin * costOfFundsAnnual) / 365;
         const netQr = qrSalesPath[d];
         const operatingCost = Math.round(baseDaily * opCostRatio);
@@ -606,6 +727,9 @@ export function runCreditBehaviourSimulation(
           }
         }
 
+        if (aWorkingCap <= 0 && aPrin + aInt > 0) {
+          aBufferDepleted = true;
+        }
         if (aConsecArrears >= UNIFIED_CONSEC_DEFAULT || aMissed >= UNIFIED_CUMUL_DEFAULT || aConsecInsolvent >= 12) {
           aDefaulted = true;
         }
@@ -632,6 +756,9 @@ export function runCreditBehaviourSimulation(
       isDefaultedOrMaturedUnpaid: aDefaulted || aMaturedUnpaid,
       npvPaise: aNpv,
       wcDays: aWcDays,
+      principalDaysSum: aPrincipalDaysSum,
+      netIncomeOverHorizonPaise,
+      bufferDepleted: aBufferDepleted,
     });
     const aBucket = wcBuckets.find((b) => aWcDays >= b.min && aWcDays < b.max) ?? wcBuckets[wcBuckets.length - 1];
     aBucket.adaptive += 1;
@@ -653,11 +780,45 @@ export function runCreditBehaviourSimulation(
     let gCof = 0;
     let gAttempts = 0;
     let gAgentColl = 0;
+    let gPrincipalDaysSum = 0;
+    let gBufferDepleted = false;
+    let leakageDetected = false;
+    let observedDeclineRegime = trendGate.action === 'step_down';
+    const aaSalesHistory: number[] = [];
     const gQueue: PendingSweepItem[] = [];
     agent.disbursed += principalStart;
     clusterDisb[clusterIdx] += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
+      // Strictly observable 1d-lagged AA sales inflow
+      aaSalesHistory.push(d === 0 ? baseDaily : totalSalesPath[d - 1]);
+
+      if (!leakageDetected && d >= 2) {
+        const fastCheck = detectFastLeakageFromDailyNets({
+          qrDailyNets: qrSalesPath.slice(Math.max(0, d - 5), d + 1),
+          aaSalesDailyInflows: aaSalesHistory.slice(Math.max(0, d - 5), d + 1),
+          baselineDailyPaise: baseDaily,
+          policy: simPolicy,
+        });
+        if (fastCheck.fast_leakage_detected) {
+          leakageDetected = true;
+          fastLeakageTriggers += 1;
+          if (hasStrategicLeakage && d >= 10) {
+            leakageDetectionLags.push(d - 10);
+          }
+        }
+      }
+
+      if (!observedDeclineRegime && d >= 30) {
+        let sum14 = 0;
+        for (let k = d - 13; k <= d; k++) sum14 += qrSalesPath[k];
+        let sum5 = 0;
+        for (let k = d - 4; k <= d; k++) sum5 += qrSalesPath[k];
+        if (sum14 / 14 <= baseDaily * 0.72 && sum5 / 5 <= baseDaily * 0.78) {
+          observedDeclineRegime = true;
+        }
+      }
+
       if (d >= 7 && alertDay === -1 && gPrin + gInt > 0 && !gDefaulted) {
         const last7 = qrSalesPath.slice(d - 6, d + 1);
         const lowCount = last7.filter((v) => v < baseDaily * 0.6).length;
@@ -670,7 +831,7 @@ export function runCreditBehaviourSimulation(
           if (fDefaultDay > d) {
             leadTimes.push(fDefaultDay - d);
           }
-          if (!hasStrategicLeakage && gHolidayUsed < simPolicy.holiday.max_per_90d) {
+          if (!leakageDetected && gHolidayUsed < simPolicy.holiday.max_per_90d) {
             gHolidayLeft = simPolicy.holiday.auto_approve_max_days;
             gHolidayUsed += 1;
           }
@@ -678,11 +839,12 @@ export function runCreditBehaviourSimulation(
       }
 
       if (gPrin + gInt > 0 && !gDefaulted) {
+        gPrincipalDaysSum += gPrin;
         gCof += (gPrin * costOfFundsAnnual) / 365;
         const inHoliday = gHolidayLeft > 0;
         if (inHoliday) gHolidayLeft -= 1;
 
-        const earnedStepdown = !hasStrategicLeakage && !structuralDecline && gMissed === 0 && d >= 30;
+        const earnedStepdown = !leakageDetected && !observedDeclineRegime && gMissed === 0 && d >= 30;
         const effectiveApr = earnedStepdown ? Math.max(costOfFundsAnnual, baseApr - stepdownBps / 10000) : baseApr;
 
         const baseQr = qrSalesPath[d];
@@ -693,6 +855,7 @@ export function runCreditBehaviourSimulation(
           gConsecInsolvent = 0;
         }
         const daysRemaining = Math.max(1, simPolicy.repayment.max_tenure_days - d);
+        const useFallbackSweep = leakageDetected && enableFastLeakageFallback && !inHoliday;
         const step = computeDailyRepaymentStep({
           outstandingPrincipal: gPrin,
           accruedInterest: gInt,
@@ -701,7 +864,7 @@ export function runCreditBehaviourSimulation(
           bandShare,
           daysRemaining,
           lineStatus: inHoliday ? 'holiday' : 'active',
-          netSettlement: baseQr,
+          netSettlement: useFallbackSweep ? Math.max(baseQr, baseDaily) : baseQr,
           policy: simPolicy,
           collectionMode,
         });
@@ -711,19 +874,22 @@ export function runCreditBehaviourSimulation(
 
         if (collectionMode === 'settle_then_sweep') {
           gWorkingCap = Math.min(baseDaily * 35, gWorkingCap + totalSalesPath[d] - operatingCost);
-          if (!inHoliday && step.shortfallToArrears > 0) {
+          if (!inHoliday && !useFallbackSweep && step.shortfallToArrears > 0) {
             gMissed += 1;
             gConsecArrears += 1;
           }
           if (step.cappedByMandateLimit) {
             sweepCapHitDays += 1;
           }
-          if (!inHoliday && step.scheduledDebitAmount > 0) {
+          const scheduledSweepAmt = useFallbackSweep
+            ? Math.min(gPrin + gInt, maxDebitPerAttempt, Math.round(baseDaily * bandShare))
+            : step.scheduledDebitAmount;
+          if (!inHoliday && scheduledSweepAmt > 0) {
             sweepNoticesTotal += 1;
             gQueue.push({
               dueDay: d,
               readyDay: d + lagDays,
-              amount: step.scheduledDebitAmount,
+              amount: scheduledSweepAmt,
               retriesUsed: 0,
               arrearsBooked: false,
             });
@@ -806,6 +972,9 @@ export function runCreditBehaviourSimulation(
           }
         }
 
+        if (gWorkingCap <= 0 && gPrin + gInt > 0) {
+          gBufferDepleted = true;
+        }
         if (gConsecArrears >= UNIFIED_CONSEC_DEFAULT || gMissed >= UNIFIED_CUMUL_DEFAULT || gConsecInsolvent >= 12) {
           gDefaulted = true;
         }
@@ -835,6 +1004,9 @@ export function runCreditBehaviourSimulation(
       isDefaultedOrMaturedUnpaid: gDefaulted || gMaturedUnpaid,
       npvPaise: gNpv,
       wcDays: gWcDays,
+      principalDaysSum: gPrincipalDaysSum,
+      netIncomeOverHorizonPaise,
+      bufferDepleted: gBufferDepleted,
     });
     clusterColl[clusterIdx] += gAgentColl;
   }
@@ -846,9 +1018,10 @@ export function runCreditBehaviourSimulation(
   const sortedClusterLoss = [...clusterLossRates].sort((a, b) => a - b);
   const p95CorrelatedLoss = Number((sortedClusterLoss[sortedClusterLoss.length - 1] ?? 0).toFixed(1));
 
-  const fixedMissedAvg = Number((fixed.missedTotal / N).toFixed(2));
-  const adaptMissedAvg = Number((adapt.missedTotal / N).toFixed(2));
-  const agentMissedAvg = Number((agent.missedTotal / N).toFixed(2));
+  const fundedCount = Math.max(1, fixed.fundedCount);
+  const fixedMissedAvg = Number((fixed.missedTotal / fundedCount).toFixed(2));
+  const adaptMissedAvg = Number((adapt.missedTotal / fundedCount).toFixed(2));
+  const agentMissedAvg = Number((agent.missedTotal / fundedCount).toFixed(2));
   const reductionPct =
     fixedMissedAvg > 0
       ? Number((((fixedMissedAvg - agentMissedAvg) / fixedMissedAvg) * 100).toFixed(1))
@@ -883,18 +1056,26 @@ export function runCreditBehaviourSimulation(
   const fLossCi = bootstrapMeanCi95(fixed.lossArr, params.seed + 44);
   const gLossCi = bootstrapMeanCi95(agent.lossArr, params.seed + 55);
   const gCureCi = bootstrapMeanCi95(agentCureOutcomes.length ? agentCureOutcomes : [0], params.seed + 66);
+  const pairedCmDiffs = agent.cmArr.map((g, idx) => g - (fixed.cmArr[idx] ?? 0));
+  const pairedCmDiffCi = bootstrapMeanCi95(pairedCmDiffs, params.seed + 177);
 
+  const curveDenom = Math.max(1, fixed.fundedCount);
   const survivalCurve = [];
   const curveStep = horizonDays > 96 ? 3 : 2;
   for (let d = 0; d < horizonDays; d += curveStep) {
     survivalCurve.push({
       day: d + 1,
-      fixed_current_pct: Number(((fixedCurrentByDay[d] / N) * 100).toFixed(1)),
-      adaptive_current_pct: Number(((adaptCurrentByDay[d] / N) * 100).toFixed(1)),
-      adaptive_agent_current_pct: Number(((agentCurrentByDay[d] / N) * 100).toFixed(1)),
+      fixed_current_pct: Number(((fixedCurrentByDay[d] / curveDenom) * 100).toFixed(1)),
+      adaptive_current_pct: Number(((adaptCurrentByDay[d] / curveDenom) * 100).toFixed(1)),
+      adaptive_agent_current_pct: Number(((agentCurrentByDay[d] / curveDenom) * 100).toFixed(1)),
       in_shock: d >= shockStartDay && d < shockStartDay + shockLen,
     });
   }
+
+  const avgLeakageLagDays =
+    leakageDetectionLags.length > 0
+      ? Number((leakageDetectionLags.reduce((a, b) => a + b, 0) / leakageDetectionLags.length).toFixed(2))
+      : 0;
 
   const avgLeadTime =
     leadTimes.length > 0
@@ -930,9 +1111,15 @@ export function runCreditBehaviourSimulation(
     contribution_margin_inr: cmAvg,
     gross_npv_inr: npvAvg,
     loss_rate_pct: creditLossPct,
-    default_rate_pct: Number(((acc.defaults / N) * 100).toFixed(1)),
+    default_rate_pct: Number(((acc.defaults / Math.max(1, acc.fundedCount)) * 100).toFixed(1)),
     cure_rate_pct: cureRatePct,
     recovery_pct: recoveryPct,
+    avg_total_credit_cost_inr: Math.round(mean(acc.totalCreditCostArr)),
+    effective_all_in_apr_pct: Number(mean(acc.effectiveAprArr).toFixed(2)),
+    cost_of_credit_share_pct: Number(mean(acc.costShareArr).toFixed(2)),
+    p90_cost_of_credit_share_pct: percentile90(acc.costShareArr),
+    merchant_buffer_depleted_pct: Number(((acc.bufferDepletedCount / Math.max(1, acc.fundedCount)) * 100).toFixed(1)),
+    declined_trend_count: acc.declinedTrendCount,
   });
 
   const unitEconomics: ArmUnitEconomics[] = [
@@ -941,8 +1128,17 @@ export function runCreditBehaviourSimulation(
     toUnitEconRow('Adaptive + Stress Agent', agent, agentCmAvg, agentNpvAvg, agentCreditLossPct, agentCurePct, agentRecPct),
   ];
 
+  const agentEcon = unitEconomics[2];
+
   return {
-    params: { ...params, scenario, geo_correlation: geoCorrelation },
+    params: {
+      ...params,
+      scenario,
+      geo_correlation: geoCorrelation,
+      enable_underwriting_trend_gate: enableUnderwritingTrendGate,
+      enable_fast_leakage_fallback: enableFastLeakageFallback,
+      pre_draw_decline_onset_mode: preDrawOnsetMode,
+    },
     disclaimer:
       `Synthetic simulation (${N} merchants, ${horizonDays}d tenure horizon, mode=${collectionMode}, lag=${lagHours}h, scenario=${scenario}, APR=${(baseApr * 100).toFixed(1)}%, share=${(bandShare * 100).toFixed(1)}%, cover=${baseCoverDays}d, LGD=${Math.round(econ.lgd * 100)}%, CoF=${(costOfFundsAnnual * 100).toFixed(1)}%, buffer=${bufferDays}d, opCost=${Math.round(opCostRatio * 100)}%): not real-world portfolio performance.`,
     unified_default_definition: `Identical across all 3 arms: default triggers at >= ${UNIFIED_CONSEC_DEFAULT} consecutive shortfall days OR >= ${UNIFIED_CUMUL_DEFAULT} cumulative shortfall days OR unpaid principal remaining at ${horizonDays}d maturity.`,
@@ -977,9 +1173,9 @@ export function runCreditBehaviourSimulation(
       adaptive_missed_days_avg: adaptMissedAvg,
       adaptive_agent_missed_days_avg: agentMissedAvg,
       missed_days_reduction_pct: reductionPct,
-      fixed_default_rate_pct: Number(((fixed.defaults / N) * 100).toFixed(1)),
-      adaptive_default_rate_pct: Number(((adapt.defaults / N) * 100).toFixed(1)),
-      adaptive_agent_default_rate_pct: Number(((agent.defaults / N) * 100).toFixed(1)),
+      fixed_default_rate_pct: Number(((fixed.defaults / Math.max(1, fixed.fundedCount)) * 100).toFixed(1)),
+      adaptive_default_rate_pct: Number(((adapt.defaults / Math.max(1, adapt.fundedCount)) * 100).toFixed(1)),
+      adaptive_agent_default_rate_pct: Number(((agent.defaults / Math.max(1, agent.fundedCount)) * 100).toFixed(1)),
       fixed_lender_recovery_pct: fixedRecPct,
       adaptive_lender_recovery_pct: adaptRecPct,
       adaptive_agent_lender_recovery_pct: agentRecPct,
@@ -1006,6 +1202,12 @@ export function runCreditBehaviourSimulation(
           : 0,
       fixed_wc_days_avg: Number(mean(fixed.wcArr).toFixed(2)),
       adaptive_agent_wc_days_avg: Number(mean(agent.wcArr).toFixed(2)),
+      underwriting_declined_count: underwritingDeclinedCount,
+      underwriting_stepped_down_count: underwritingSteppedDownCount,
+      fast_leakage_triggers: fastLeakageTriggers,
+      avg_leakage_detection_lag_days: avgLeakageLagDays,
+      adaptive_agent_cost_of_credit_share_pct: agentEcon.cost_of_credit_share_pct,
+      adaptive_agent_effective_apr_pct: agentEcon.effective_all_in_apr_pct,
       confidence_intervals_95: {
         fixed_npv_inr: [Math.round(fNpvCi[0]), Math.round(fNpvCi[1])],
         adaptive_npv_inr: [Math.round(aNpvCi[0]), Math.round(aNpvCi[1])],
@@ -1016,6 +1218,7 @@ export function runCreditBehaviourSimulation(
         fixed_loss_pct: [Number(fLossCi[0].toFixed(2)), Number(fLossCi[1].toFixed(2))],
         adaptive_agent_loss_pct: [Number(gLossCi[0].toFixed(2)), Number(gLossCi[1].toFixed(2))],
         adaptive_agent_cure_pct: [Number(gCureCi[0].toFixed(1)), Number(gCureCi[1].toFixed(1))],
+        agent_vs_fixed_cm_diff_inr: [Math.round(pairedCmDiffCi[0]), Math.round(pairedCmDiffCi[1])],
       },
     },
     unit_economics: unitEconomics,

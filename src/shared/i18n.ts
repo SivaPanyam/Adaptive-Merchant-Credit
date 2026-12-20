@@ -177,6 +177,20 @@ export const REASON_CODES: Record<ReasonCodeKey, Record<LanguageCode, ReasonCode
       improve: 'ప్రస్తుతం మీరు ఏమీ చేయనవసరం లేదు. తనిఖీ పూర్తయిన తర్వాత తెలియజేస్తాము.',
     },
   },
+  declining_revenue_trend: {
+    en: {
+      text: 'Your recent daily QR sales have declined steadily compared to your earlier baseline.',
+      improve: 'Stabilize daily QR collections over the next 30–60 days before drawing new credit.',
+    },
+    hi: {
+      text: 'आपकी हाल की रोज़ की QR बिक्री पिछले औसत की तुलना में लगातार घटी है।',
+      improve: 'नया क्रेडिट लेने से पहले अगले 30–60 दिनों तक रोज़ की QR बिक्री को स्थिर रखें।',
+    },
+    te: {
+      text: 'మీ ఇటీవలి రోజువారీ QR అమ్మకాలు మునుపటి సగటుతో పోలిస్తే క్రమంగా తగ్గాయి.',
+      improve: 'కొత్త క్రెడిట్ తీసుకునే ముందు వచ్చే 30–60 రోజులు రోజువారీ QR వసూళ్లను స్థిరపరచండి.',
+    },
+  },
   strong_cashflow: {
     en: {
       text: 'Your daily QR collections are steady and healthy.',

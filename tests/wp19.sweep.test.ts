@@ -50,9 +50,9 @@ async function main() {
   const defaultPolicy = parsePolicyYaml(rawYaml);
 
   // -------------------------------------------------------------------------
-  // 1. Policy v3 parsing
+  // 1. Policy v4 parsing
   // -------------------------------------------------------------------------
-  assert.equal(defaultPolicy.schema_version, 3, 'Default policy schema_version must be 3');
+  assert.equal(defaultPolicy.schema_version, 4, 'Default policy schema_version must be 4');
   assert.equal(
     defaultPolicy.collection_mode,
     'settle_then_sweep',

@@ -13,7 +13,7 @@ import type {
 } from '../shared/types.ts';
 import { daysBetweenIso } from './clock.ts';
 import { computeDailyRepaymentStep } from './ledgerEngine.ts';
-import { computeLimitFormula, mapPdToBand } from './policyEngine.ts';
+import { computeLimitFormula, mapPdToBand, type RevenueTrendGateResult } from './policyEngine.ts';
 
 export const RISK_MODEL_ARTIFACT_VERSION = 2;
 
@@ -1088,6 +1088,7 @@ export function scoreMerchantRisk(params: {
   model: TrainedRiskBundle;
   existingLine?: import('../shared/types.ts').CreditLine;
   hasOpenStress?: boolean;
+  trendGate?: RevenueTrendGateResult;
 }): {
   pd: number;
   pdConformalInterval: [number, number];
@@ -1096,8 +1097,9 @@ export function scoreMerchantRisk(params: {
   reasonCodes: ReasonCodeKey[];
   improvementTip?: string;
   limitCalc: ReturnType<typeof computeLimitFormula>;
+  trendGate?: RevenueTrendGateResult;
 } {
-  const { merchant, features, fraudScore, policy, model, existingLine, hasOpenStress } = params;
+  const { merchant, features, fraudScore, policy, model, existingLine, hasOpenStress, trendGate } = params;
   const row = vectorize(features);
 
   const featureContribs = new Array(MODEL_FEATURES.length).fill(0);
@@ -1146,6 +1148,7 @@ export function scoreMerchantRisk(params: {
     policy,
     existingLine,
     hasOpenStress,
+    trendGate,
   });
 
   const contributions: ShapContribution[] = MODEL_FEATURES.map((mf, idx) => {
@@ -1178,10 +1181,17 @@ export function scoreMerchantRisk(params: {
     reasonCodes.push('fraud_hold');
     improvementTip = 'Ensure customer QR payments come from distinct genuine buyers and avoid self/linked-device transactions.';
   } else {
+    if (limitCalc.declineReason === 'declining_revenue_trend') {
+      reasonCodes.push('declining_revenue_trend');
+      improvementTip =
+        'Stabilize daily QR collections over the next 30–60 days before drawing new credit.';
+    }
     if (limitCalc.declineReason === 'short_history' || features.tenure_days < policy.limits.min_history_days) {
       reasonCodes.push('short_history');
       const rem = Math.max(1, policy.limits.min_history_days - features.tenure_days);
-      improvementTip = `Continue consistent daily QR collections for ${rem} more days to meet the ${policy.limits.min_history_days}-day history requirement.`;
+      improvementTip =
+        improvementTip ??
+        `Continue consistent daily QR collections for ${rem} more days to meet the ${policy.limits.min_history_days}-day history requirement.`;
     }
     if (features.active_trading_days < policy.limits.min_active_days && !reasonCodes.includes('low_active_days')) {
       reasonCodes.push('low_active_days');
@@ -1233,6 +1243,7 @@ export function scoreMerchantRisk(params: {
     reasonCodes: reasonCodes.slice(0, 3),
     improvementTip,
     limitCalc,
+    trendGate,
   };
 }
 
