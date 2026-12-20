@@ -665,17 +665,21 @@ export async function runAllAcceptanceTests(): Promise<{
     const fixedCm = sim.summary.fixed_contribution_margin_inr;
     const agentLoss = sim.summary.adaptive_agent_credit_loss_pct;
     const fixedLoss = sim.summary.fixed_credit_loss_pct;
+    const diffCi = ci.agent_vs_fixed_cm_diff_inr;
     const hasFiniteCis =
       Number.isFinite(ci.adaptive_agent_cm_inr[0]) &&
       Number.isFinite(ci.adaptive_agent_cm_inr[1]) &&
       Number.isFinite(ci.adaptive_agent_loss_pct[0]) &&
-      Number.isFinite(ci.adaptive_agent_loss_pct[1]);
-    // Gate: valid unit-economics CIs AND Adaptive+Agent improves contribution margin over Fixed AND keeps loss rate CI upper bound <= 10%
+      Number.isFinite(ci.adaptive_agent_loss_pct[1]) &&
+      Array.isArray(diffCi) &&
+      Number.isFinite(diffCi[0]) &&
+      Number.isFinite(diffCi[1]);
+    // Gate: valid unit-economics CIs AND paired common-random-numbers ΔCM 95% CI > ₹0 AND loss rate 95% CI upper bound <= 10%
+    // (Recorded in docs/decisions.md; replaces conservative unpaired marginal overlap test.)
     const passed =
       hasFiniteCis &&
-      ci.adaptive_agent_cm_inr[0] > ci.fixed_cm_inr[1] &&
+      diffCi![0] > 0 &&
       ci.adaptive_agent_loss_pct[1] <= 10;
-    const diffCi = ci.agent_vs_fixed_cm_diff_inr;
     const diffStr = diffCi ? `; Paired ΔCM 95% CI [₹${diffCi[0].toLocaleString('en-IN')}, ₹${diffCi[1].toLocaleString('en-IN')}]` : '';
     results.push({
       id: 'SIM-G2',
