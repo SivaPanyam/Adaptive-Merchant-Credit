@@ -90,6 +90,7 @@ export function createApp(options: AppOptions = {}) {
       'http://localhost:3000',
       'http://127.0.0.1:3000',
       process.env.APP_URL,
+      process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
       ...(process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()) : []),
     ].filter((v): v is string => Boolean(v))
   );
@@ -99,7 +100,11 @@ export function createApp(options: AppOptions = {}) {
       origin: (origin, callback) => {
         if (!origin) return callback(null, true);
         if (allowedOrigins.has(origin)) return callback(null, true);
-        if (demoMode && /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(origin)) {
+        if (
+          demoMode &&
+          (/^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(origin) ||
+            /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin))
+        ) {
           return callback(null, true);
         }
         return callback(new Error(`Origin '${origin}' not allowed by CORS policy.`));

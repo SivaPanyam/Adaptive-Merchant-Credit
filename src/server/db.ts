@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type {
   AuditLogEntry,
@@ -106,7 +107,12 @@ export class SqlitePersistence {
   readonly dbPath: string;
   private closed = false;
 
-  constructor(dbPath = process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), '.data', 'adaptive_credit.db')) {
+  constructor(
+    dbPath = process.env.SQLITE_DB_PATH ||
+      (process.env.VERCEL
+        ? path.join(os.tmpdir(), 'adaptive_credit.db')
+        : path.resolve(process.cwd(), '.data', 'adaptive_credit.db'))
+  ) {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
       const dir = path.dirname(dbPath);

@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,14 +19,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-      - run: npm ci
-      - run: npm run lint
-      - run: npm test
-      - run: npm run test:acceptance
-      - run: npm run release:gate
-      - run: npm run build
+      - name: Install dependencies
+        run: npm ci
+      - name: Type-check (lint)
+        run: npm run lint
+      - name: Run isolated test suites
+        run: npm test
+      - name: Run acceptance suite (reports honest SIM-G2 status)
+        run: npm run test:acceptance
+      - name: Run model & fairness release gate
+        if: ${{ !cancelled() }}
+        run: npm run release:gate
+      - name: Build frontend bundle
+        if: ${{ !cancelled() }}
+        run: npm run build
