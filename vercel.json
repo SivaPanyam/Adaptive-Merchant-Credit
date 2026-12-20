@@ -1,10 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "npm ci",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "functions": {
     "api/index.ts": {
-      "includeFiles": "{config,models,contracts}/**"
+      "includeFiles": "{config,models,contracts}/**",
+      "maxDuration": 30
     }
   },
   "rewrites": [
