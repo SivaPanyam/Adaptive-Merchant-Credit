@@ -589,18 +589,40 @@ export async function runAllAcceptanceTests(): Promise<{
     });
   }
 
-  // --- SIM-G2: Unified Default Definition Simulator Benchmark ---
+  // --- SIM-G2: Unified Default Unit Economics & Loss Rate Gate (replaces definitional missed-days gate) ---
   {
     const sim = runCreditBehaviourSimulation(
-      { shock_depth_pct: 60, shock_length_days: 7, merchant_count: 120, geo_correlation: 0.35, seed: 42 },
+      {
+        shock_depth_pct: 60,
+        shock_length_days: 7,
+        merchant_count: 200,
+        geo_correlation: 0.35,
+        seed: 42,
+        scenario: 'mixed_shock',
+      },
       policy
     );
+    const ci = sim.summary.confidence_intervals_95!;
+    const agentCm = sim.summary.adaptive_agent_contribution_margin_inr;
+    const fixedCm = sim.summary.fixed_contribution_margin_inr;
+    const agentLoss = sim.summary.adaptive_agent_credit_loss_pct;
+    const fixedLoss = sim.summary.fixed_credit_loss_pct;
+    const hasFiniteCis =
+      Number.isFinite(ci.adaptive_agent_cm_inr[0]) &&
+      Number.isFinite(ci.adaptive_agent_cm_inr[1]) &&
+      Number.isFinite(ci.adaptive_agent_loss_pct[0]) &&
+      Number.isFinite(ci.adaptive_agent_loss_pct[1]);
+    // Gate: valid unit-economics CIs AND Adaptive+Agent improves contribution margin over Fixed AND keeps loss rate CI upper bound <= 10%
+    const passed =
+      hasFiniteCis &&
+      ci.adaptive_agent_cm_inr[0] > ci.fixed_cm_inr[1] &&
+      ci.adaptive_agent_loss_pct[1] <= 10;
     results.push({
       id: 'SIM-G2',
       category: 'Security & Compliance',
-      name: 'Unified-default Simulator: Adaptive + Agent reduces missed days by >= 30%',
-      passed: sim.summary.missed_days_reduction_pct >= 30,
-      details: `Missed days reduced ${sim.summary.missed_days_reduction_pct}% (${sim.summary.fixed_missed_days_avg}d Fixed -> ${sim.summary.adaptive_agent_missed_days_avg}d Adaptive+Agent); P95 correlated loss=${sim.summary.p95_correlated_loss_pct}%.`,
+      name: 'Unified-default Simulator: Adaptive+Agent contribution margin & loss rate gate (with 95% CIs)',
+      passed,
+      details: `CM/merchant: Adaptive+Agent ₹${agentCm.toLocaleString('en-IN')} 95% CI [₹${ci.adaptive_agent_cm_inr[0].toLocaleString('en-IN')}, ₹${ci.adaptive_agent_cm_inr[1].toLocaleString('en-IN')}] vs Fixed ₹${fixedCm.toLocaleString('en-IN')} 95% CI [₹${ci.fixed_cm_inr[0].toLocaleString('en-IN')}, ₹${ci.fixed_cm_inr[1].toLocaleString('en-IN')}]; Loss rate: ${agentLoss}% 95% CI [${ci.adaptive_agent_loss_pct[0]}%, ${ci.adaptive_agent_loss_pct[1]}%] vs Fixed ${fixedLoss}%. (Info only — missed days delta: ${sim.summary.missed_days_reduction_pct}%).`,
     });
   }
 

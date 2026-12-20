@@ -205,46 +205,48 @@ export function SimulatorWorkspace() {
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Shortfall / Missed Days Cut</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
-                -{result.summary.missed_days_reduction_pct}%
+              <div className="text-xs text-slate-500">Contribution Margin / Merchant</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-[#0B4F6C] mt-1">
+                ₹{result.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                {result.summary.fixed_missed_days_avg}d Fixed → {result.summary.adaptive_agent_missed_days_avg}d Adaptive
+                {result.summary.confidence_intervals_95
+                  ? `95% CI [₹${result.summary.confidence_intervals_95.adaptive_agent_cm_inr[0].toLocaleString('en-IN')}, ₹${result.summary.confidence_intervals_95.adaptive_agent_cm_inr[1].toLocaleString('en-IN')}] · `
+                  : ''}
+                Fixed ₹{result.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')}
               </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Default Rate (Unified Rule)</div>
+              <div className="text-xs text-slate-500">Credit Loss Rate (LGD × EAD)</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                {result.summary.adaptive_agent_credit_loss_pct}% vs {result.summary.fixed_credit_loss_pct}%
+              </div>
+              <div className="text-xs text-slate-500 font-mono mt-1">
+                {result.summary.confidence_intervals_95
+                  ? `95% CI [${result.summary.confidence_intervals_95.adaptive_agent_loss_pct[0]}%, ${result.summary.confidence_intervals_95.adaptive_agent_loss_pct[1]}%] · `
+                  : ''}
+                Cure: {result.summary.adaptive_agent_cure_rate_pct}% vs {result.summary.fixed_cure_rate_pct}%
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Default Rate &amp; Gross NPV (Secondary)</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {result.summary.adaptive_agent_default_rate_pct}% vs {result.summary.fixed_default_rate_pct}%
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                Cure Rate: {result.summary.adaptive_agent_cure_rate_pct}% vs {result.summary.fixed_cure_rate_pct}%
+                Gross NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')} (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')})
               </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Lender Recovery &amp; NPV</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-[#0B4F6C] mt-1">
-                {result.summary.adaptive_agent_lender_recovery_pct}%
-              </div>
-              <div className="text-xs text-slate-500 font-mono mt-1">
-                NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')}{' '}
-                {result.summary.confidence_intervals_95
-                  ? `95% CI [₹${result.summary.confidence_intervals_95.adaptive_agent_npv_inr[0].toLocaleString('en-IN')}, ₹${result.summary.confidence_intervals_95.adaptive_agent_npv_inr[1].toLocaleString('en-IN')}]`
-                  : ''}{' '}
-                (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')})
-              </div>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Merchant Cost &amp; Tail Loss</div>
+              <div className="text-xs text-slate-500">Merchant Cost &amp; Info Metrics</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 ₹{result.summary.adaptive_agent_merchant_cost_inr.toLocaleString('en-IN')}
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                P95 Correlated Loss: {result.summary.p95_correlated_loss_pct}% · Lead {result.summary.avg_stress_lead_time_days}d
+                P95 Correlated Loss: {result.summary.p95_correlated_loss_pct}% · Info missed days Δ -{result.summary.missed_days_reduction_pct}%
               </div>
             </div>
           </div>

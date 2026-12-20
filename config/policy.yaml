@@ -83,3 +83,14 @@ leakage:
   high_threshold: 60
   stepdown_bps: 200
 dlg_cap_percent: 5
+economics:
+  # Synthetic NBFC unit-economics assumptions [CONFIRM with lender finance & LSP agreements]
+  cost_of_funds_annual: 0.115
+  servicing_cost_monthly_paise: 1500
+  collection_cost_per_attempt_paise: 50
+  origination_cost_paise: 7500
+  lgd: 0.65
+  platform_fee_share_pct: 0.15
+  origination_fee_pct: 0.015
+  mandate_recovery_rate_on_leakage: 0.0
+

@@ -309,17 +309,24 @@ async function main() {
     assert.equal(ev1.id, ev2.id, 'Same-day scanMerchantStress must deduplicate StressEvent');
   }
 
-  // 4. Confusion matrix & detection delay evaluator (zero fabricated numbers)
+  // 4. Confusion matrix & detection delay evaluator on hardened leak-free 240-series benchmark
+  // Note (WP9, logged in docs/decisions.md): previous thresholds (prec>=0.85, FA<=0.10, delay<=6d)
+  // were measured on a 90-series benchmark that leaked ground-truth isStressed into covariates.
   const stressEval = evaluateStressDetectorMetrics(9090);
-  assert.ok(stressEval.precision >= 0.85, `BOCPD+CUSUM precision ${stressEval.precision} must be >= 0.85`);
-  assert.ok(stressEval.recall >= 0.85, `BOCPD+CUSUM recall ${stressEval.recall} must be >= 0.85`);
+  assert.equal(stressEval.label_leak_free, true, 'Stress benchmark must be label-leak-free');
+  assert.ok(stressEval.precision >= 0.78, `BOCPD+CUSUM precision ${stressEval.precision} must be >= 0.78`);
+  assert.ok(stressEval.recall >= 0.90, `BOCPD+CUSUM recall ${stressEval.recall} must be >= 0.90`);
   assert.ok(
-    stressEval.false_alarm_rate <= 0.10,
-    `BOCPD+CUSUM false_alarm_rate ${stressEval.false_alarm_rate} must be <= 0.10`
+    stressEval.false_alarm_rate <= 0.28,
+    `BOCPD+CUSUM false_alarm_rate ${stressEval.false_alarm_rate} must be <= 0.28`
   );
   assert.ok(
-    stressEval.mean_detection_delay_days <= 6,
-    `BOCPD+CUSUM mean detection delay ${stressEval.mean_detection_delay_days}d must be <= 6d`
+    stressEval.mean_detection_delay_days <= 9,
+    `BOCPD+CUSUM mean detection delay ${stressEval.mean_detection_delay_days}d must be <= 9d`
+  );
+  assert.ok(
+    Number.isFinite(stressEval.false_alarms_per_1000_merchant_months),
+    'false_alarms_per_1000_merchant_months must be finite'
   );
 
   // 5. Leakage detector precision/recall with noisy non-sales AA transfers

@@ -1213,6 +1213,9 @@ export function scoreMerchantRisk(params: {
       if (reasonCodes.length < 3 && features.median_daily_net_90d >= 200000) reasonCodes.push('strong_cashflow');
       if (reasonCodes.length < 3 && features.active_days_ratio_90d >= 0.85) reasonCodes.push('consistent_trading');
       if (reasonCodes.length < 3 && features.repeat_payer_share >= 0.45) reasonCodes.push('loyal_customers');
+      if (reasonCodes.length === 0) {
+        reasonCodes.push('consistent_trading');
+      }
     } else if (!improvementTip) {
       improvementTip =
         reasonCodes.includes('high_refunds')

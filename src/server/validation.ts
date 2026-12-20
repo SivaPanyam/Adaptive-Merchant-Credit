@@ -237,6 +237,18 @@ export const PolicyConfigZodSchema = z
       })
       .optional(),
     dlg_cap_percent: z.number().min(1).max(15),
+    economics: z
+      .object({
+        cost_of_funds_annual: z.number().min(0).max(0.35),
+        servicing_cost_monthly_paise: z.number().int().min(0).max(500_000),
+        collection_cost_per_attempt_paise: z.number().int().min(0).max(50_000),
+        origination_cost_paise: z.number().int().min(0).max(1_000_000),
+        lgd: z.number().gt(0).lte(1),
+        platform_fee_share_pct: z.number().min(0).max(0.8),
+        origination_fee_pct: z.number().min(0).max(0.1),
+        mandate_recovery_rate_on_leakage: z.number().min(0).max(1).optional(),
+      })
+      .strict(),
   })
   .strict()
   .refine((p) => p.fraud.freeze_threshold > p.fraud.cap_threshold, {
@@ -285,4 +297,7 @@ export const PolicyConfigZodSchema = z
   })
   .refine((p) => p.stress.watch < p.stress.high && p.stress.high < p.stress.critical, {
     message: 'stress thresholds must satisfy watch < high < critical',
+  })
+  .refine((p) => p.bands.A.apr >= p.economics.cost_of_funds_annual, {
+    message: 'Lowest active band APR (bands.A.apr) must cover economics.cost_of_funds_annual',
   });

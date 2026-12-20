@@ -98,6 +98,18 @@ export interface PolicyConfig {
     stepdown_bps: number;
   };
   dlg_cap_percent: number;
+  economics: EconomicsConfig;
+}
+
+export interface EconomicsConfig {
+  cost_of_funds_annual: number; // e.g., 0.115 = 11.5% p.a.
+  servicing_cost_monthly_paise: number; // active line servicing cost / month
+  collection_cost_per_attempt_paise: number; // UPI/QR/NACH attempt fee
+  origination_cost_paise: number; // KYC, AA pull, underwriting per draw/line
+  lgd: number; // Loss Given Default in (0, 1]
+  platform_fee_share_pct: number; // LSP share of interest + fee income in [0, 1]
+  origination_fee_pct: number; // Processing fee % of principal (disclosed in KFS)
+  mandate_recovery_rate_on_leakage?: number; // Optional eNACH/AutoPay fallback capture share on diverted sales (0..1)
 }
 
 export interface MerchantFairnessAttributes {
@@ -583,12 +595,49 @@ export interface SimulatorParams {
   buffer_days?: number;
   operating_cost_ratio?: number;
   short_pay_fraction?: number;
+  pricing_override?: {
+    apr?: number;
+    share?: number;
+    cover_days?: number;
+    stepdown_bps?: number;
+    origination_fee_pct?: number;
+    mandate_recovery_rate_on_leakage?: number;
+  };
+}
+
+export interface ArmUnitEconomics {
+  mode: string;
+  avg_principal_inr: number;
+  interest_income_inr: number;
+  fee_income_inr: number;
+  cost_of_funds_inr: number;
+  servicing_cost_inr: number;
+  collection_cost_inr: number;
+  origination_cost_inr: number;
+  platform_fee_share_inr: number;
+  credit_loss_inr: number;
+  contribution_margin_inr: number;
+  gross_npv_inr: number;
+  loss_rate_pct: number;
+  default_rate_pct: number;
+  cure_rate_pct: number;
+  recovery_pct: number;
 }
 
 export interface SimulatorResult {
   params: SimulatorParams;
   disclaimer: string;
   unified_default_definition: string;
+  economics_assumptions: EconomicsConfig;
+  pricing_applied: {
+    apr: number;
+    share: number;
+    cover_days: number;
+    stepdown_bps: number;
+    origination_fee_pct: number;
+    mandate_recovery_rate_on_leakage: number;
+    horizon_days: number;
+  };
   summary: {
     fixed_missed_days_avg: number;
     adaptive_missed_days_avg: number;
@@ -603,6 +652,12 @@ export interface SimulatorResult {
     fixed_lender_npv_inr: number;
     adaptive_lender_npv_inr: number;
     adaptive_agent_lender_npv_inr: number;
+    fixed_contribution_margin_inr: number;
+    adaptive_contribution_margin_inr: number;
+    adaptive_agent_contribution_margin_inr: number;
+    fixed_credit_loss_pct: number;
+    adaptive_credit_loss_pct: number;
+    adaptive_agent_credit_loss_pct: number;
     fixed_merchant_cost_inr: number;
     adaptive_merchant_cost_inr: number;
     adaptive_agent_merchant_cost_inr: number;
@@ -618,11 +673,15 @@ export interface SimulatorResult {
       fixed_npv_inr: [number, number];
       adaptive_npv_inr: [number, number];
       adaptive_agent_npv_inr: [number, number];
+      fixed_cm_inr: [number, number];
+      adaptive_cm_inr: [number, number];
+      adaptive_agent_cm_inr: [number, number];
       fixed_loss_pct: [number, number];
       adaptive_agent_loss_pct: [number, number];
       adaptive_agent_cure_pct: [number, number];
     };
   };
+  unit_economics: ArmUnitEconomics[];
   survival_curve: Array<{
     day: number;
     fixed_current_pct: number;
@@ -640,6 +699,7 @@ export interface SimulatorResult {
     recovery_pct: number;
     loss_pct: number;
     npv_inr: number;
+    contribution_margin_inr: number;
     cure_rate_pct: number;
     avg_interest_inr: number;
   }>;

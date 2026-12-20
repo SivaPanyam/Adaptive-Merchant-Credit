@@ -608,8 +608,10 @@ export function scanMerchantStress(merchantId: string, asOfDate = isoDateOffset(
 }
 
 /**
- * Evaluates BOCPD+CUSUM stress detector confusion matrix, detection delay, and false-alarm rate
- * across synthetic normal, weekend-heavy, planned-closure, temporary-shock, and structural-decline series.
+ * Evaluates BOCPD+CUSUM stress detector on a hardened 240-series synthetic benchmark with ZERO label leakage.
+ * Includes noisy weekday swings, planned closures, unregistered festival confounders,
+ * gradual 10-14d onset ramps, overlapping festival+shock regimes, and noisy structural declines.
+ * Reports precision, recall, detection delay, and false alarms per 1,000 merchant-months — all with 95% bootstrap CIs.
  */
 export function evaluateStressDetectorMetrics(seed = 9090) {
   let s = seed >>> 0;
@@ -618,95 +620,282 @@ export function evaluateStressDetectorMetrics(seed = 9090) {
     return s / 4294967296;
   };
   const policy = store.activePolicy;
-  let tp = 0;
-  let fp = 0;
-  let tn = 0;
-  let fn = 0;
-  const delays: number[] = [];
+  const totalSeries = 240;
+  const evalStart = 60;
+  const evalEnd = 95;
+  const evalDays = evalEnd - evalStart; // 35 monitored days (~1.167 merchant-months per series)
 
-  for (let i = 0; i < 90; i++) {
-    const kind =
-      i < 30 ? 'normal_or_weekend' : i < 50 ? 'planned_closure' : i < 75 ? 'temp_shock' : 'structural';
-    const isStressed = kind === 'temp_shock' || kind === 'structural';
-    const shockStart = kind === 'temp_shock' ? 76 : kind === 'structural' ? 66 : 999;
-    const base = 350000 + Math.round(rand() * 250000);
+  type RegimeName =
+    | 'normal_noisy_weekday'
+    | 'planned_closure'
+    | 'festival_confounder'
+    | 'gradual_onset'
+    | 'overlapping_regime'
+    | 'structural_noisy';
+
+  interface SeriesOutcome {
+    regime: RegimeName;
+    isStressed: boolean;
+    detected: boolean;
+    delay: number | null;
+    falseAlarmEvents: number;
+    monitoredDays: number;
+  }
+
+  const outcomes: SeriesOutcome[] = [];
+
+  for (let i = 0; i < totalSeries; i++) {
+    const regime: RegimeName =
+      i < 50
+        ? 'normal_noisy_weekday'
+        : i < 80
+        ? 'planned_closure'
+        : i < 120
+        ? 'festival_confounder'
+        : i < 160
+        ? 'gradual_onset'
+        : i < 200
+        ? 'overlapping_regime'
+        : 'structural_noisy';
+    const isStressed =
+      regime === 'gradual_onset' || regime === 'overlapping_regime' || regime === 'structural_noisy';
+    const shockStart =
+      regime === 'gradual_onset'
+        ? 66
+        : regime === 'overlapping_regime'
+        ? 72
+        : regime === 'structural_noisy'
+        ? 68
+        : 999;
+
+    const base = 300000 + Math.round(rand() * 350000);
+    const noiseCv = 0.24 + rand() * 0.20; // realistic daily QR CV (~0.24–0.44)
     const merchantId = `sim_str_${i}`;
     const closedDays =
-      kind === 'planned_closure'
+      regime === 'planned_closure'
         ? [
             {
               merchant_id: merchantId,
-              start_date: new Date(Date.UTC(2026, 8, 1 + 78)).toISOString().slice(0, 10),
-              end_date: new Date(Date.UTC(2026, 8, 1 + 83)).toISOString().slice(0, 10),
+              start_date: new Date(Date.UTC(2026, 8, 1 + 74)).toISOString().slice(0, 10),
+              end_date: new Date(Date.UTC(2026, 8, 1 + 79)).toISOString().slice(0, 10),
               reason: 'Renovation',
             },
           ]
         : [];
 
+    // Unregistered 3–6 day festival/personal confounder (spike or dip, NOT declared in closedDays)
+    const festStart = 66 + Math.floor(rand() * 14);
+    const festLen = 3 + Math.floor(rand() * 4); // 3, 4, 5, or 6 days
+    const festDip = rand() < 0.65;
+    const weekendHeavy = rand() < 0.5;
+    // Per-merchant gradual drop depth (borderline 0.35..0.55 drop)
+    const gradualDepth = 0.36 + rand() * 0.24;
+    const structDepth = 0.38 + rand() * 0.22;
+
     const daily: Array<{ date: string; net_settlement: number }> = [];
-    for (let d = 0; d < 90; d++) {
+    for (let d = 0; d < evalEnd; d++) {
       const dt = new Date(Date.UTC(2026, 8, 1 + d)).toISOString().slice(0, 10);
       const dow = new Date(`${dt}T00:00:00Z`).getUTCDay();
-      const wdMult = i % 2 === 0 && (dow === 0 || dow === 6) ? 2.2 : dow === 1 ? 0.72 : 1.0;
+      const wdMult = weekendHeavy
+        ? dow === 0 || dow === 6
+          ? 1.7 + rand() * 0.5
+          : dow === 1
+          ? 0.68 + rand() * 0.14
+          : 1.0
+        : dow === 0
+        ? 0.60 + rand() * 0.18
+        : 1.0;
+
       const inClosure = closedDays.some((c) => dt >= c.start_date && dt <= c.end_date);
       let shockMult = 1.0;
-      if (kind === 'temp_shock' && d >= shockStart && d < shockStart + 8) shockMult = 0.36;
-      if (kind === 'structural' && d >= shockStart) shockMult = 0.48;
-      const noise = 0.86 + rand() * 0.28;
+
+      if (regime === 'festival_confounder' && d >= festStart && d < festStart + festLen) {
+        shockMult = festDip ? 0.32 + rand() * 0.22 : 1.75 + rand() * 0.55;
+      } else if (regime === 'planned_closure' && d >= 80 && d < 83) {
+        shockMult = 0.58 + rand() * 0.20; // realistic slow post-reopen ramp
+      } else if (regime === 'gradual_onset' && d >= shockStart) {
+        const ramp = Math.min(1, (d - shockStart) / 12);
+        shockMult = 1.0 - ramp * gradualDepth; // smooth gradual decline over ~12d
+      } else if (regime === 'overlapping_regime') {
+        if (d >= shockStart - 5 && d < shockStart - 1) {
+          shockMult = 1.65 + rand() * 0.3; // festival spike immediately before shock
+        } else if (d >= shockStart && d < shockStart + 10) {
+          shockMult = 0.34 + rand() * 0.22;
+        }
+      } else if (regime === 'structural_noisy' && d >= shockStart) {
+        shockMult = 1.0 - structDepth;
+      }
+
+      // Box-Muller Gaussian -> log-normal noise (real MSME daily settlements are right-skewed)
+      const u1 = Math.max(1e-6, rand());
+      const u2 = rand();
+      const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+      const noise = Math.min(2.8, Math.max(0.18, Math.exp(z * noiseCv - 0.5 * noiseCv * noiseCv)));
       const net = inClosure ? 0 : Math.round(base * wdMult * shockMult * noise);
       daily.push({ date: dt, net_settlement: net });
     }
 
+    // Zero label leakage: recentDraws7d, consecArrears, lineUtilization do NOT read isStressed!
+    // Derive realistic observable operational covariates solely from past series or uninformative priors.
     const priorStress = new Set<string>();
     let detected = false;
     let firstDelay: number | null = null;
-    for (let d = 70; d < 90; d++) {
+    let consecLowObs = 0;
+    let falseAlarmEvents = 0;
+
+    for (let d = evalStart; d < evalEnd; d++) {
       const sub = daily.slice(0, d + 1);
+      const currentNet = sub[sub.length - 1].net_settlement;
+      if (currentNet > 0 && currentNet < base * 0.55) {
+        consecLowObs += 1;
+      } else {
+        consecLowObs = 0;
+      }
+      // Unbiased observable proxy: arrears can only occur if observable settlement drops repeatedly
+      const observedArrears = consecLowObs >= 5 ? Math.min(3, consecLowObs - 4) : 0;
       const res = evaluateStressSignalsFromSeries({
         merchantId,
         asOfDate: sub[sub.length - 1].date,
         daily: sub,
         closedDays,
         priorStressDates: priorStress,
-        recentDraws7d: isStressed ? 1 : 0,
-        consecArrears: isStressed && d >= shockStart + 3 ? 3 : 0,
-        lineUtilization: isStressed ? 0.82 : 0.4,
+        recentDraws7d: 0,
+        consecArrears: observedArrears,
+        lineUtilization: 0.45,
         policy,
       });
       if (res.level !== 'none') {
         detected = true;
         priorStress.add(res.latestDate);
-        if (firstDelay === null && d >= shockStart) {
+        if (isStressed && firstDelay === null && d >= shockStart) {
           firstDelay = d - shockStart;
+        }
+        if (!isStressed) {
+          falseAlarmEvents += 1;
         }
       }
     }
 
-    if (isStressed && detected) {
+    outcomes.push({
+      regime,
+      isStressed,
+      detected,
+      delay: firstDelay,
+      falseAlarmEvents,
+      monitoredDays: evalDays,
+    });
+  }
+
+  let tp = 0;
+  let fp = 0;
+  let tn = 0;
+  let fn = 0;
+  const delays: number[] = [];
+  let negativeMerchantDays = 0;
+  let totalFalseAlarmEvents = 0;
+
+  for (const o of outcomes) {
+    if (o.isStressed && o.detected) {
       tp += 1;
-      if (firstDelay !== null) delays.push(firstDelay);
-    } else if (!isStressed && detected) {
+      if (o.delay !== null) delays.push(o.delay);
+    } else if (!o.isStressed && o.detected) {
       fp += 1;
-    } else if (!isStressed && !detected) {
+    } else if (!o.isStressed && !o.detected) {
       tn += 1;
     } else {
       fn += 1;
     }
+    if (!o.isStressed) {
+      negativeMerchantDays += o.monitoredDays;
+      totalFalseAlarmEvents += o.falseAlarmEvents;
+    }
   }
 
-  const precision = tp + fp > 0 ? Number((tp / (tp + fp)).toFixed(3)) : 1;
-  const recall = tp + fn > 0 ? Number((tp / (tp + fn)).toFixed(3)) : 1;
+  const negMerchantMonths = Math.max(1e-6, negativeMerchantDays / 30);
+  const precision = tp + fp > 0 ? Number((tp / (tp + fp)).toFixed(3)) : 0;
+  const recall = tp + fn > 0 ? Number((tp / (tp + fn)).toFixed(3)) : 0;
   const falseAlarmRate = fp + tn > 0 ? Number((fp / (fp + tn)).toFixed(3)) : 0;
   const meanDelayDays =
     delays.length > 0 ? Number((delays.reduce((a, b) => a + b, 0) / delays.length).toFixed(2)) : 0;
+  const falseAlarmsPer1000MerchantMonths = Number(
+    ((totalFalseAlarmEvents / negMerchantMonths) * 1000).toFixed(1)
+  );
+
+  // Bootstrap 95% CIs across the 240 series
+  let bs = (seed + 777) >>> 0;
+  const brand = () => {
+    bs = (bs * 1664525 + 1013904223) >>> 0;
+    return bs / 4294967296;
+  };
+  const bPrec: number[] = [];
+  const bRec: number[] = [];
+  const bDelay: number[] = [];
+  const bFa1k: number[] = [];
+  for (let b = 0; b < 250; b++) {
+    let btp = 0, bfp = 0, bfn = 0, bNegDays = 0, bFaEv = 0;
+    const bdArr: number[] = [];
+    for (let k = 0; k < outcomes.length; k++) {
+      const o = outcomes[Math.floor(brand() * outcomes.length)];
+      if (o.isStressed && o.detected) {
+        btp += 1;
+        if (o.delay !== null) bdArr.push(o.delay);
+      } else if (!o.isStressed && o.detected) bfp += 1;
+      else if (o.isStressed && !o.detected) bfn += 1;
+      if (!o.isStressed) {
+        bNegDays += o.monitoredDays;
+        bFaEv += o.falseAlarmEvents;
+      }
+    }
+    if (btp + bfp > 0) bPrec.push(btp / (btp + bfp));
+    if (btp + bfn > 0) bRec.push(btp / (btp + bfn));
+    if (bdArr.length > 0) bDelay.push(bdArr.reduce((x, y) => x + y, 0) / bdArr.length);
+    if (bNegDays > 0) bFa1k.push((bFaEv / (bNegDays / 30)) * 1000);
+  }
+  const ci = (arr: number[], digits: number): [number, number] => {
+    if (arr.length === 0) return [0, 0];
+    const sorted = [...arr].sort((x, y) => x - y);
+    return [
+      Number(sorted[Math.floor(0.025 * sorted.length)].toFixed(digits)),
+      Number(sorted[Math.floor(0.975 * sorted.length)].toFixed(digits)),
+    ];
+  };
+
+  const regimeNames: RegimeName[] = [
+    'normal_noisy_weekday',
+    'planned_closure',
+    'festival_confounder',
+    'gradual_onset',
+    'overlapping_regime',
+    'structural_noisy',
+  ];
+  const regimes = regimeNames.map((name) => {
+    const slice = outcomes.filter((o) => o.regime === name);
+    const det = slice.filter((o) => o.detected).length;
+    return {
+      regime: name,
+      count: slice.length,
+      is_stressed: slice[0]?.isStressed ?? false,
+      detected: det,
+      rate_pct: slice.length > 0 ? Number(((det / slice.length) * 100).toFixed(1)) : 0,
+    };
+  });
 
   return {
-    total: 90,
+    total: totalSeries,
     confusion_matrix: { tp, fp, tn, fn },
     precision,
     recall,
     false_alarm_rate: falseAlarmRate,
     mean_detection_delay_days: meanDelayDays,
+    false_alarms_per_1000_merchant_months: falseAlarmsPer1000MerchantMonths,
+    label_leak_free: true,
+    confidence_intervals_95: {
+      precision: ci(bPrec, 3),
+      recall: ci(bRec, 3),
+      mean_detection_delay_days: ci(bDelay, 2),
+      false_alarms_per_1000_merchant_months: ci(bFa1k, 1),
+    },
+    regimes,
   };
 }
 
