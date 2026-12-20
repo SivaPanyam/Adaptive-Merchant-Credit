@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://amc.local/contracts/events/audit.recorded.v1.schema.json",
+  "title": "in.amc.audit.recorded.v1",
+  "x-contract-version": "1.0.0",
+  "type": "object",
+  "required": ["actor_id", "action", "entity_id"],
+  "properties": {
+    "actor_id": { "type": "string" },
+    "action": { "type": "string" },
+    "entity_id": { "type": "string" },
+    "hash": { "type": "string" }
+  }
+}

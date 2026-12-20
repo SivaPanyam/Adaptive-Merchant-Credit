@@ -17,8 +17,8 @@ import {
   requireMerchantScope,
   signSessionToken,
   verifyOtpChallenge,
-  verifyStaffCredentials,
 } from './auth.ts';
+import { createDemoIdentityPort } from './ports/demoIdentityAdapter.ts';
 import { buildFraudRingGraph, evaluateMerchantFraud } from './fraudEngine.ts';
 import { estimateInterventionBenefits } from './interventionEngine.ts';
 import { analyzeSettlementLeakage } from './leakageDetector.ts';
@@ -71,6 +71,7 @@ export function createApp(options: AppOptions = {}) {
   getSessionSigningSecret();
 
   const demoMode = resolveDemoMode(options.demoMode);
+  const identityPort = createDemoIdentityPort({ demoMode });
   const app = express();
 
   app.set('trust proxy', 1);
@@ -308,17 +309,17 @@ export function createApp(options: AppOptions = {}) {
     });
   });
 
-  app.post('/v1/auth/session', (req, res) => {
+  app.post('/v1/auth/session', async (req, res) => {
     const data = parseBody(AuthSessionSchema, req, res);
     if (!data) return;
 
     const traceId = newTraceId();
-    const verified = verifyStaffCredentials(
-      data.actor_id,
-      { password: data.password, mock_sso_id: data.mock_sso_id },
-      demoMode
-    );
-    if (!verified.ok) {
+    const authResult = await identityPort.authenticate({
+      actor_id: data.actor_id,
+      password: data.password,
+      mock_sso_id: data.mock_sso_id,
+    });
+    if (!authResult.ok) {
       store.logAudit({
         actor_type: 'user',
         actor_id: data.actor_id,
@@ -326,25 +327,25 @@ export function createApp(options: AppOptions = {}) {
         entity: 'auth',
         entity_id: data.actor_id,
         before_json: null,
-        after_json: { reason: verified.error },
+        after_json: { reason: authResult.error },
         trace_id: traceId,
       });
-      return res.status(verified.status).json({ error: verified.error, trace_id: traceId });
+      return res.status(authResult.status).json({ error: authResult.error, trace_id: traceId });
     }
 
     const principalPayload = {
-      actor_id: verified.staff.actor_id,
-      role: verified.staff.role,
+      actor_id: authResult.principal.actor_id,
+      role: authResult.principal.role,
     };
-    const token = signSessionToken(principalPayload, 1800);
+    const token = authResult.token;
     store.logAudit({
       actor_type: 'user',
-      actor_id: verified.staff.actor_id,
+      actor_id: authResult.principal.actor_id,
       action: 'auth.staff_login',
       entity: 'auth',
-      entity_id: verified.staff.actor_id,
+      entity_id: authResult.principal.actor_id,
       before_json: null,
-      after_json: { role: verified.staff.role, via: data.password ? 'password' : 'mock_sso' },
+      after_json: { role: authResult.principal.role, via: data.password ? 'password' : 'mock_sso' },
       trace_id: traceId,
     });
     respondWithTrace(res, { token, principal: principalPayload, trace_id: traceId });

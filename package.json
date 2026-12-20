@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/ledger.property.test.ts && tsx tests/wp1.auth.test.ts && tsx tests/wp2.risk.test.ts && tsx tests/wp7.reliability.test.ts && tsx tests/wp3_wp5.test.ts && tsx tests/wp4.agent.test.ts && tsx tests/wp6.simulator.test.ts && tsx tests/wp8.compliance.test.ts && tsx tests/wp9.economics.test.ts",
+    "test": "tsx tests/ledger.property.test.ts && tsx tests/wp1.auth.test.ts && tsx tests/wp2.risk.test.ts && tsx tests/wp7.reliability.test.ts && tsx tests/wp3_wp5.test.ts && tsx tests/wp4.agent.test.ts && tsx tests/wp6.simulator.test.ts && tsx tests/wp8.compliance.test.ts && tsx tests/wp9.economics.test.ts && tsx tests/wp18.ports.test.ts",
     "test:acceptance": "tsx scripts/run-acceptance.ts",
     "release:gate": "tsx scripts/release-gate.ts",
     "sim:report": "tsx scripts/sim-report.ts",

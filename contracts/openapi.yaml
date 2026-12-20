@@ -1,0 +1,171 @@
+openapi: 3.1.0
+info:
+  title: Adaptive Merchant Credit — Embedded Decision & Experience API
+  version: 1.0.0
+  description: |
+    Versioned synchronous HTTP contract for embedding Adaptive Merchant Credit inside a host merchant platform.
+    Advisory by default: credit decisions, disbursements, and collections remain owned by the lending partner.
+    All monetary values are integer paise (INR × 100). Regulatory clauses are marked [CONFIRM] pending counsel review.
+servers:
+  - url: /
+    description: Host-embedded deployment boundary (India residency)
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Host IdentityPort token (or demo HMAC session token when DEMO_MODE is active)
+  schemas:
+    MoneyPaise:
+      type: integer
+      minimum: 0
+      description: Integer amount in minor currency units (paise)
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+paths:
+  /healthz:
+    get:
+      summary: Liveness & readiness probe
+      security: []
+      responses:
+        '200':
+          description: Service healthy
+  /v1/merchants/{id}/line:
+    get:
+      summary: Fetch merchant line state, active balance, and advisory signals
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Credit line summary }
+        '403': { description: Forbidden (merchant scope mismatch) }
+  /v1/merchants/{id}/explain:
+    get:
+      summary: Fetch reason codes, SHAP-style factor contributions, and Venn-Abers interval
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Explanation bundle }
+  /v1/merchants/{id}/leakage:
+    get:
+      summary: Fetch settlement leakage score and retention step-down eligibility
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Leakage assessment }
+  /v1/consents:
+    post:
+      summary: Grant or revoke purpose-scoped merchant consent
+      responses:
+        '200': { description: Consent recorded }
+        '400': { description: Validation error }
+  /v1/draws:preview:
+    post:
+      summary: Generate Key Fact Statement (KFS) bound to merchant, amount, APR, and expiry
+      responses:
+        '200': { description: KFS preview }
+  /v1/kfs/{kfsId}/acknowledge-scroll:
+    post:
+      summary: Record KFS review acknowledgement with body_hash and minimum dwell time
+      parameters:
+        - name: kfsId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Acknowledgement stored }
+  /v1/draws:
+    post:
+      summary: Request draw confirmation (idempotent; live fraud re-check; lender-to-borrower direct flow [CONFIRM])
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '201': { description: Draw created }
+        '400': { description: Policy/consent/KFS gate failed }
+  /v1/draws/{drawId}/cancel-cooling-off:
+    post:
+      summary: Cancel draw within configured cooling-off window [CONFIRM]
+      parameters:
+        - name: drawId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Cooling-off exit processed }
+  /v1/merchants/{id}/repay:
+    post:
+      summary: Early repayment (zero prepayment penalty)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Repayment recorded }
+  /v1/merchants/{id}/holiday-response:
+    post:
+      summary: Merchant response to lender-approved hardship pause offer
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Response recorded }
+  /v1/cases:
+    get:
+      summary: List support & servicing cases
+      responses:
+        '200': { description: Case list }
+  /v1/cases/{id}/decision:
+    post:
+      summary: Record human lender/checker decision on a servicing case
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Case decided }
+  /v1/policy:
+    get:
+      summary: Read active policy configuration (including unit-economics assumptions)
+      responses:
+        '200': { description: Active policy }
+  /v1/policy/propose:
+    post:
+      summary: Propose new policy version (requires separate checker approval)
+      responses:
+        '201': { description: Policy draft created }
+  /v1/audit:
+    get:
+      summary: Query hash-chained immutable audit trail
+      responses:
+        '200': { description: Audit log entries }
+  /v1/models/monitoring:
+    get:
+      summary: Read model performance, calibration, fairness, and proxy monitoring metrics
+      responses:
+        '200': { description: Monitoring snapshot }
+  /v1/simulate:
+    post:
+      summary: Run synthetic multi-arm simulation returning contribution margin and loss rate CIs
+      responses:
+        '200': { description: Simulation result }

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://amc.local/contracts/events/lender.decision.v1.schema.json",
+  "title": "in.amc.lender.decision.v1",
+  "x-contract-version": "1.0.0",
+  "type": "object",
+  "required": ["decision_id", "lender_id", "merchant_id", "selected_action", "approved", "advisory_only"],
+  "properties": {
+    "decision_id": { "type": "string" },
+    "lender_id": { "type": "string" },
+    "merchant_id": { "type": "string" },
+    "selected_action": {
+      "type": "string",
+      "enum": ["none", "nudge_only", "holiday", "restructure", "human_review", "rate_stepdown"]
+    },
+    "approved": { "type": "boolean" },
+    "advisory_only": { "type": "boolean" },
+    "reason": { "type": "string" }
+  }
+}

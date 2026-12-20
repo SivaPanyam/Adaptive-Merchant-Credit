@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://amc.local/contracts/events/settlement.recorded.v1.schema.json",
+  "title": "in.amc.settlement.recorded.v1",
+  "x-contract-version": "1.0.0",
+  "type": "object",
+  "required": ["merchant_id", "date", "net_settlement_paise", "txn_count"],
+  "properties": {
+    "merchant_id": { "type": "string" },
+    "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "net_settlement_paise": { "type": "integer" },
+    "gross_collections_paise": { "type": "integer" },
+    "refunds_paise": { "type": "integer" },
+    "chargebacks_paise": { "type": "integer" },
+    "fees_paise": { "type": "integer" },
+    "txn_count": { "type": "integer", "minimum": 0 },
+    "unique_payers": { "type": "integer", "minimum": 0 }
+  }
+}

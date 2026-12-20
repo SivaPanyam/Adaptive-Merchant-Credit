@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://amc.local/contracts/events/cloudevents.schema.json",
+  "title": "CloudEvents 1.0 Envelope",
+  "x-contract-version": "1.0.0",
+  "type": "object",
+  "required": ["specversion", "id", "source", "type", "time", "datacontenttype", "data"],
+  "properties": {
+    "specversion": { "type": "string", "const": "1.0" },
+    "id": { "type": "string", "minLength": 4 },
+    "source": { "type": "string", "minLength": 3 },
+    "type": { "type": "string" },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "type": "string", "const": "application/json" },
+    "subject": { "type": "string" },
+    "data": { "type": "object" }
+  },
+  "additionalProperties": false
+}

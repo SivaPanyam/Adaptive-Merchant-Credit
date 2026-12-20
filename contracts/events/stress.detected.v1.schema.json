@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://amc.local/contracts/events/stress.detected.v1.schema.json",
+  "title": "in.amc.stress.detected.v1",
+  "x-contract-version": "1.0.0",
+  "type": "object",
+  "required": ["merchant_id", "lender_id", "stress_score", "estimated_drop_pct", "advisory_only"],
+  "properties": {
+    "merchant_id": { "type": "string" },
+    "lender_id": { "type": "string" },
+    "stress_score": { "type": "number", "minimum": 0, "maximum": 100 },
+    "estimated_drop_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+    "advisory_only": { "type": "boolean" },
+    "reason_codes": { "type": "array", "items": { "type": "string" } }
+  }
+}
