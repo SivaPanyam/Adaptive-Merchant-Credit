@@ -19,6 +19,7 @@ import {
   verifyOtpChallenge,
 } from './auth.ts';
 import { createDemoIdentityPort } from './ports/demoIdentityAdapter.ts';
+import { daysBetweenIso } from './clock.ts';
 import { buildFraudRingGraph, evaluateMerchantFraud } from './fraudEngine.ts';
 import { estimateInterventionBenefits } from './interventionEngine.ts';
 import { analyzeSettlementLeakage } from './leakageDetector.ts';
@@ -1467,7 +1468,6 @@ export function createApp(options: AppOptions = {}) {
     const activeCount = lines.filter((l) => l.status === 'active').length;
     const holidayCount = lines.filter((l) => l.status === 'holiday').length;
     const frozenCount = lines.filter((l) => l.status === 'frozen').length;
-    const arrearsCount = lines.filter((l) => l.arrears > 0).length;
 
     const openFraudCases = store.cases.filter((c) => c.kind === 'fraud_review' && c.status === 'open').length;
     const openApprovalCases = store.cases.filter((c) => c.kind !== 'fraud_review' && c.status === 'open').length;
@@ -1482,18 +1482,86 @@ export function createApp(options: AppOptions = {}) {
       stressCounts[lvl] += 1;
     }
 
+    const todayIso = isoDateOffset(0, store.clock);
+    const oldestOpenDueByLine = new Map<string, string>();
+    for (const c of store.mandateCollections) {
+      if (c.status === 'failed' || c.status === 'retried' || c.status === 'notified' || c.status === 'due_computed') {
+        const prev = oldestOpenDueByLine.get(c.line_id);
+        if (!prev || c.due_date < prev) oldestOpenDueByLine.set(c.line_id, c.due_date);
+      }
+    }
+    const shortfallRunsByLine = new Map<string, string[]>();
+    for (const r of store.repaymentRuns) {
+      if (r.shortfall_to_arrears > 0) {
+        const list = shortfallRunsByLine.get(r.line_id) ?? [];
+        list.push(r.date);
+        shortfallRunsByLine.set(r.line_id, list);
+      }
+    }
+
+    const bucketTotals = {
+      current: { count: 0, paise: 0 },
+      d1_15: { count: 0, paise: 0 },
+      d16_30: { count: 0, paise: 0 },
+      d60_plus: { count: 0, paise: 0 },
+    };
+    for (const l of lines) {
+      const exposure = l.outstanding_principal + l.accrued_interest;
+      if (l.status === 'frozen' && exposure > 0) {
+        bucketTotals.d60_plus.count += 1;
+        bucketTotals.d60_plus.paise += exposure;
+        continue;
+      }
+      if (l.arrears <= 0) {
+        bucketTotals.current.count += 1;
+        bucketTotals.current.paise += exposure;
+        continue;
+      }
+      const dates = shortfallRunsByLine.get(l.id) ?? [];
+      const oldestShortfall = dates.length > 0 ? dates.reduce((a, b) => (a < b ? a : b)) : oldestOpenDueByLine.get(l.id);
+      const dpd = oldestShortfall ? Math.max(1, daysBetweenIso(oldestShortfall, todayIso)) : 1;
+      if (dpd >= 60) {
+        bucketTotals.d60_plus.count += 1;
+        bucketTotals.d60_plus.paise += exposure;
+      } else if (dpd >= 16) {
+        bucketTotals.d16_30.count += 1;
+        bucketTotals.d16_30.paise += exposure;
+      } else {
+        bucketTotals.d1_15.count += 1;
+        bucketTotals.d1_15.paise += exposure;
+      }
+    }
+
     const dpdBuckets = [
-      { bucket: 'Current (0 DPD)', count: Math.max(0, lines.length - arrearsCount - frozenCount), exposure_inr: Math.round((totalOutstanding * 0.91) / 100) },
-      { bucket: '1–15 DPD (Arrears)', count: Math.max(1, arrearsCount), exposure_inr: Math.round((totalOutstanding * 0.06) / 100) },
-      { bucket: '16–30 DPD', count: 2, exposure_inr: Math.round((totalOutstanding * 0.02) / 100) },
-      { bucket: '60+ DPD (Default)', count: 1, exposure_inr: Math.round((totalOutstanding * 0.01) / 100) },
+      { bucket: 'Current (0 DPD)', count: bucketTotals.current.count, exposure_inr: Math.round(bucketTotals.current.paise / 100) },
+      { bucket: '1–15 DPD (Arrears)', count: bucketTotals.d1_15.count, exposure_inr: Math.round(bucketTotals.d1_15.paise / 100) },
+      { bucket: '16–30 DPD', count: bucketTotals.d16_30.count, exposure_inr: Math.round(bucketTotals.d16_30.paise / 100) },
+      { bucket: '60+ DPD (Default)', count: bucketTotals.d60_plus.count, exposure_inr: Math.round(bucketTotals.d60_plus.paise / 100) },
     ];
-    const dlgUtilisedPct = 1.8;
+
+    // Expected DLG draw computed from live 60+ DPD exposure * configured LGD over total portfolio limit
+    const lgd = store.activePolicy.economics.lgd;
+    const expectedLossPaise = Math.round(bucketTotals.d60_plus.paise * lgd);
+    const dlgUtilisedPct =
+      totalLimit > 0 ? Number(((expectedLossPaise / totalLimit) * 100).toFixed(2)) : 0;
+
+    const collectionsSummary = {
+      total: store.mandateCollections.length,
+      pending: store.mandateCollections.filter(
+        (c) => c.status === 'due_computed' || c.status === 'notified' || c.status === 'retried'
+      ).length,
+      collected: store.mandateCollections.filter((c) => c.status === 'collected').length,
+      failed: store.mandateCollections.filter((c) => c.status === 'failed').length,
+      cancelled: store.mandateCollections.filter((c) => c.status === 'cancelled').length,
+    };
 
     respondWithTrace(res, {
       lender_id: store.activePolicy.lender_id,
       lender_name: store.activePolicy.lender_name,
       policy_version: store.activePolicy.version,
+      collection_mode: store.activePolicy.collection_mode,
+      max_apr_cap: store.activePolicy.welfare.max_apr_cap,
+      collections_summary: collectionsSummary,
       merchant_count: store.merchants.size,
       total_limit_inr: Math.round(totalLimit / 100),
       total_exposure_inr: Math.round(totalOutstanding / 100),

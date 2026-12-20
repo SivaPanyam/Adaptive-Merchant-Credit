@@ -170,6 +170,8 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
             {summary?.lender_name ?? 'SuryaFin NBFC Ltd.'} · Lender ID{' '}
             <span className="font-mono">{summary?.lender_id ?? 'LND_SURYAFIN_NBFC_01'}</span> · Policy v
             {summary?.policy_version ?? 1}
+            {summary?.collection_mode ? ` · ${summary.collection_mode}` : ''}
+            {typeof summary?.max_apr_cap === 'number' ? ` · APR cap ${Math.round(summary.max_apr_cap * 100)}%` : ''}
           </div>
         </div>
 
@@ -243,6 +245,9 @@ export function LenderConsole({ refreshKey, onDataMutated }: LenderConsoleProps)
             </div>
             <div className="text-xs text-slate-500 mt-1">
               {summary.open_fraud_queue} Fraud Ops open
+              {summary.collections_summary
+                ? ` · ${summary.collections_summary.pending} sweeps pending, ${summary.collections_summary.failed} failed`
+                : ''}
             </div>
           </div>
           <div className="bg-white border border-slate-200 rounded-xl p-4">

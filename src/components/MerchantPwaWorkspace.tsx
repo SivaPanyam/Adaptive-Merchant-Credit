@@ -745,6 +745,9 @@ export function MerchantPwaWorkspace({
                         <div className="text-xs text-[#0B4F6C] font-medium mt-1">
                           {line.status === 'holiday'
                             ? t.statusHoliday
+                            : lineData.collection_mode === 'settle_then_sweep' &&
+                              (lineData.pending_collections?.length ?? 0) > 0
+                            ? `${lineData.pending_collections.length} sweep queued (${lineData.collection_config?.notification_lag_hours ?? 24}h notice)`
                             : (lineData.todays_repayment?.due ?? 0) === 0
                             ? t.pausedLowSales
                             : `${Math.round(line.share_rate * 100)}% of net sales`}

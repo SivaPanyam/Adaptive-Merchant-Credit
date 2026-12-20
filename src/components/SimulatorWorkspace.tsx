@@ -80,6 +80,8 @@ export function SimulatorWorkspace() {
           <strong>Synthetic Data &amp; Unified Default Rule:</strong>{' '}
           {result?.disclaimer ??
             'All three arms share an identical default definition (5+ consecutive missed/partial days OR 10+ cumulative shortfall days) on seeded synthetic cash flows.'}
+          {result?.pricing_applied &&
+            ` · Mode: ${result.pricing_applied.collection_mode} (${result.pricing_applied.notification_lag_hours}h notice, ${result.pricing_applied.horizon_days}d horizon, APR ${(result.pricing_applied.apr * 100).toFixed(0)}%)`}
         </div>
       </div>
 
@@ -213,6 +215,9 @@ export function SimulatorWorkspace() {
                 {result.summary.confidence_intervals_95
                   ? `95% CI [₹${result.summary.confidence_intervals_95.adaptive_agent_cm_inr[0].toLocaleString('en-IN')}, ₹${result.summary.confidence_intervals_95.adaptive_agent_cm_inr[1].toLocaleString('en-IN')}] · `
                   : ''}
+                {result.summary.confidence_intervals_95?.agent_vs_fixed_cm_diff_inr
+                  ? `ΔCM [₹${result.summary.confidence_intervals_95.agent_vs_fixed_cm_diff_inr[0].toLocaleString('en-IN')}, ₹${result.summary.confidence_intervals_95.agent_vs_fixed_cm_diff_inr[1].toLocaleString('en-IN')}] · `
+                  : ''}
                 Fixed ₹{result.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')}
               </div>
             </div>
@@ -227,6 +232,9 @@ export function SimulatorWorkspace() {
                   ? `95% CI [${result.summary.confidence_intervals_95.adaptive_agent_loss_pct[0]}%, ${result.summary.confidence_intervals_95.adaptive_agent_loss_pct[1]}%] · `
                   : ''}
                 Cure: {result.summary.adaptive_agent_cure_rate_pct}% vs {result.summary.fixed_cure_rate_pct}%
+                {result.sweep_metrics
+                  ? ` · Sweep fail ${result.sweep_metrics.failure_rate_pct}% (${result.sweep_metrics.drain_failures} drain, ${result.sweep_metrics.cap_hit_days} cap d)`
+                  : ''}
               </div>
             </div>
 
@@ -236,7 +244,7 @@ export function SimulatorWorkspace() {
                 {result.summary.adaptive_agent_default_rate_pct}% vs {result.summary.fixed_default_rate_pct}%
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                Gross NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')} (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')})
+                Gross NPV ₹{result.summary.adaptive_agent_lender_npv_inr.toLocaleString('en-IN')} (Fixed ₹{result.summary.fixed_lender_npv_inr.toLocaleString('en-IN')}) · Declined: {result.summary.underwriting_declined_count}, Step-down: {result.summary.underwriting_stepped_down_count}, Fast leak: {result.summary.fast_leakage_triggers} ({result.summary.avg_leakage_detection_lag_days}d)
               </div>
             </div>
 
@@ -246,7 +254,7 @@ export function SimulatorWorkspace() {
                 ₹{result.summary.adaptive_agent_merchant_cost_inr.toLocaleString('en-IN')}
               </div>
               <div className="text-xs text-slate-500 font-mono mt-1">
-                P95 Correlated Loss: {result.summary.p95_correlated_loss_pct}% · Info missed days Δ -{result.summary.missed_days_reduction_pct}%
+                All-in APR {result.summary.adaptive_agent_effective_apr_pct}% · Cost share {result.summary.adaptive_agent_cost_of_credit_share_pct}% · P95 Loss {result.summary.p95_correlated_loss_pct}% · Info missed Δ -{result.summary.missed_days_reduction_pct}%
               </div>
             </div>
           </div>

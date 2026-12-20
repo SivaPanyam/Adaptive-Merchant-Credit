@@ -150,6 +150,12 @@ export const api = {
   getMerchantExplain: (id: string) => request<any>(`/v1/merchants/${id}/explain`),
   getMerchantDetail: (id: string) => request<any>(`/v1/merchants/${id}/detail`),
   getMerchantRepayments: (id: string) => request<any>(`/v1/merchants/${id}/repayments`),
+  getMerchantCollections: (id: string) => request<any>(`/v1/merchants/${id}/collections`),
+  runCollections: (asOfDate?: string) =>
+    request<any>('/v1/internal/collections/run', {
+      method: 'POST',
+      body: JSON.stringify(asOfDate ? { as_of_date: asOfDate } : {}),
+    }),
   getMerchantLeakage: (id: string) => request<any>(`/v1/merchants/${id}/leakage`),
 
   evaluateOffer: (id: string) =>
