@@ -50,6 +50,23 @@ export class SystemClock implements Clock {
   }
 }
 
+export function isoDateInTimeZone(isoString: string, timeZone = 'Asia/Kolkata'): string {
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) {
+    throw new Error(`Invalid ISO timestamp: ${isoString}`);
+  }
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(dt);
+  const y = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const m = parts.find((p) => p.type === 'month')?.value ?? '12';
+  const d = parts.find((p) => p.type === 'day')?.value ?? '16';
+  return `${y}-${m}-${d}`;
+}
+
 export function daysBetweenIso(startIso: string, endIso: string): number {
   const a = new Date(`${startIso.slice(0, 10)}T00:00:00Z`).getTime();
   const b = new Date(`${endIso.slice(0, 10)}T00:00:00Z`).getTime();

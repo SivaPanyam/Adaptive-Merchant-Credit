@@ -566,6 +566,10 @@ export function renderKfsBody(params: {
   costScenarios: { fast: number; average: number; slow: number };
   coolingOffHours: number;
   grievanceOfficer: string;
+  collectionMode?: 'settle_then_sweep' | 'deduct_at_source';
+  notificationLagHours?: number;
+  maxDebitPerAttemptPaise?: number;
+  rail?: 'upi_autopay' | 'enach';
 }): string {
   const amt = formatINRFromPaise(params.amount);
   const busy = formatINRFromPaise(params.expectedDaily.busy_day);
@@ -574,15 +578,23 @@ export function renderKfsBody(params: {
   const cFast = formatINRFromPaise(params.costScenarios.fast);
   const cAvg = formatINRFromPaise(params.costScenarios.average);
   const cSlow = formatINRFromPaise(params.costScenarios.slow);
+  const colMode = params.collectionMode ?? 'settle_then_sweep';
+  const lagH = params.notificationLagHours ?? 24;
+  const maxDebitStr = formatINRFromPaise(params.maxDebitPerAttemptPaise ?? 1_500_000);
+  const railLabel = (params.rail ?? 'upi_autopay') === 'enach' ? 'eNACH' : 'UPI AutoPay';
 
   if (params.lang === 'hi') {
+    const sweepNote =
+      colMode === 'settle_then_sweep'
+        ? ` दिन के सेटलमेंट के बाद ${lagH} घंटे पूर्व-सूचना के साथ ${railLabel} द्वारा बैंक खाते से वसूली (प्रति प्रयास सीमा ${maxDebitStr}, दिन में अधिकतम 1 प्रयास [CONFIRM])।`
+        : '';
     return [
       `मुख्य तथ्य विवरण (Key Fact Statement — KFS)`,
       `1. ऋणदाता (Lender Partner): ${params.lenderName} (विनियमित NBFC, क्रेडिट निर्णय का पूर्ण अधिकार ऋणदाता के पास है)`,
       `2. उधारकर्ता: ${params.merchantName} · प्रत्यक्ष बैंक खाता: ${params.bankMasked} (राशि केवल आपके अपने खाते में जाएगी, किसी तीसरे पक्ष को नहीं)`,
       `3. निकासी राशि (Draw Amount): ${amt} · प्रोसेसिंग शुल्क: ₹0 · पूर्व-भुगतान शुल्क: ₹0`,
       `4. वार्षिक ब्याज दर (APR): ${params.aprPercent.toFixed(1)}% प्रति वर्ष (दैनिक साधारण ब्याज = APR/365, कोई चक्रवृद्धि नहीं; भुगतान पहले ब्याज फिर मूलधन पर लागू होगा)`,
-      `5. अडैप्टिव दैनिक पुनर्भुगतान: आपकी दैनिक नेट QR बिक्री का ${params.bandSharePct}% (अधिकतम अवधि ${params.maxTenureDays} दिन)। कटौती कभी भी उस दिन की नेट बिक्री से अधिक नहीं होगी। बंद या शून्य बिक्री वाले दिन कटौती ₹0 होगी।`,
+      `5. अडैप्टिव दैनिक पुनर्भुगतान: आपकी दैनिक नेट QR बिक्री का ${params.bandSharePct}% (अधिकतम अवधि ${params.maxTenureDays} दिन)। कटौती कभी भी उस दिन की नेट बिक्री से अधिक नहीं होगी। बंद या शून्य बिक्री वाले दिन कटौती ₹0 होगी।${sweepNote}`,
       `   • तेज़ बिक्री दिन: ~${busy}/दिन (लगभग ${params.daysToClear.fast} दिन · अनुमानित ब्याज ${cFast})`,
       `   • सामान्य बिक्री दिन: ~${avg}/दिन (लगभग ${params.daysToClear.average} दिन · अनुमानित ब्याज ${cAvg})`,
       `   • धीमी बिक्री दिन: ~${slow}/दिन (लगभग ${params.daysToClear.slow} दिन · अनुमानित ब्याज ${cSlow})`,
@@ -593,13 +605,17 @@ export function renderKfsBody(params: {
   }
 
   if (params.lang === 'te') {
+    const sweepNote =
+      colMode === 'settle_then_sweep'
+        ? ` రోజువారీ సెటిల్మెంట్ తర్వాత ${lagH} గంటల ముందస్తు నోటీసుతో ${railLabel} ద్వారా బ్యాంక్ నుండి వసూలు (ఒకసారి గరిష్ట పరిమితి ${maxDebitStr}, రోజుకు 1 సారి మాత్రమే [CONFIRM]).`
+        : '';
     return [
       `ముఖ్య వాస్తవ ప్రకటన (Key Fact Statement — KFS)`,
       `1. రుణదాత (Lender Partner): ${params.lenderName} (నియంత్రిత NBFC — క్రెడిట్ నిర్ణయం పూర్తిగా రుణదాతదే)`,
       `2. వ్యాపారి: ${params.merchantName} · నేరుగా బ్యాంక్ ఖాతా: ${params.bankMasked} (డబ్బు మీ స్వంత ఖాతాలో మాత్రమే జమ అవుతుంది)`,
       `3. తీసుకునే మొత్తం: ${amt} · ప్రాసెసింగ్ ఫీజు: ₹0 · ముందస్తు చెల్లింపు జరిమానా: ₹0`,
       `4. వార్షిక వడ్డీ రేటు (APR): ${params.aprPercent.toFixed(1)}% (రోజువారీ సాధారణ వడ్డీ = APR/365; చెల్లింపు ముందుగా వడ్డీకి, తర్వాత అసలుకు వర్తిస్తుంది)`,
-      `5. అడాప్టివ్ రోజువారీ చెల్లింపు: మీ రోజువారీ నెట్ QR సెటిల్మెంట్‌లో ${params.bandSharePct}% (గరిష్ట కాలపరిమితి ${params.maxTenureDays} రోజులు). రోజు అమ్మకాల కంటే ఎక్కువ ఎప్పుడూ కట్ కాదు. శూన్య అమ్మకాల రోజు ₹0.`,
+      `5. అడాప్టివ్ రోజువారీ చెల్లింపు: మీ రోజువారీ నెట్ QR సెటిల్మెంట్‌లో ${params.bandSharePct}% (గరిష్ట కాలపరిమితి ${params.maxTenureDays} రోజులు). రోజు అమ్మకాల కంటే ఎక్కువ ఎప్పుడూ కట్ కాదు. శూన్య అమ్మకాల రోజు ₹0.${sweepNote}`,
       `   • ఎక్కువ అమ్మకాల రోజు: ~${busy}/రోజు (~${params.daysToClear.fast} రోజులు · అంచనా వడ్డీ ${cFast})`,
       `   • సాధారణ రోజు: ~${avg}/రోజు (~${params.daysToClear.average} రోజులు · అంచనా వడ్డీ ${cAvg})`,
       `   • తక్కువ అమ్మకాల రోజు: ~${slow}/రోజు (~${params.daysToClear.slow} రోజులు · అంచనా వడ్డీ ${cSlow})`,
@@ -609,13 +625,18 @@ export function renderKfsBody(params: {
     ].join('\n\n');
   }
 
+  const sweepEn =
+    colMode === 'settle_then_sweep'
+      ? ` Collection mode: settle-then-sweep via ${railLabel} e-mandate after ${lagH}h pre-debit notice, capped at ${maxDebitStr} per attempt and 1 debit per day [CONFIRM].`
+      : ` Collection mode: deduct-at-source [CONFIRM: may not be permitted].`;
+
   return [
     `KEY FACT STATEMENT (KFS) — REVOLVING ADAPTIVE CREDIT LINE`,
     `1. Regulated Lender Partner: ${params.lenderName} (Credit underwriting and funds belong exclusively to the lender; the platform acts solely as Lending Service Provider.)`,
     `2. Borrower & Direct Bank Flow: ${params.merchantName} · Direct Borrower Account: ${params.bankMasked}. Funds flow directly from lender to your bank account; third-party payees are blocked.`,
     `3. Draw Amount & Fees: ${amt} · Processing Fee: ₹0 · Prepayment / Early Repayment Charge: ₹0 [CONFIRM].`,
     `4. Annualised Percentage Rate (APR): ${params.aprPercent.toFixed(1)}% p.a. Daily simple accrual = APR / 365 on outstanding principal only (non-compounding). Repayments apply to accrued interest first, then principal.`,
-    `5. Adaptive Daily Repayment: ${params.bandSharePct}% of daily net QR settlement, bounded by tenure-remaining floor (outstanding / days_remaining within ${params.maxTenureDays}d) and daily cap (outstanding / 20), strictly capped at that day's net settlement. Zero sales or active Holiday = ₹0 due.`,
+    `5. Adaptive Daily Repayment: ${params.bandSharePct}% of daily net QR settlement, bounded by tenure-remaining floor (outstanding / days_remaining within ${params.maxTenureDays}d) and daily cap (outstanding / 20), strictly capped at that day's net settlement. Zero sales or active Holiday = ₹0 due.${sweepEn}`,
     `   • Busy sales day (P90 empirical): ~${busy}/day (est. ${params.daysToClear.fast} days · est. total interest ${cFast})`,
     `   • Average sales day (P50 empirical): ~${avg}/day (est. ${params.daysToClear.average} days · est. total interest ${cAvg})`,
     `   • Slow sales day (P10 empirical): ~${slow}/day (est. ${params.daysToClear.slow} days · est. total interest ${cSlow})`,

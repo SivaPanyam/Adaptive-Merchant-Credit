@@ -213,7 +213,7 @@ async function main() {
     // Restore store stress events cleanly
     store.stressEvents.splice(0, store.stressEvents.length, ...prevStress);
   } finally {
-    server.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 
   // =========================================================================
@@ -288,21 +288,25 @@ async function main() {
 
   // 3. Baseline freeze during prior stress + same-day dedup
   {
-    const iso = new AdaptiveCreditStore(false);
-    const rameshDaily = iso.settlements.get('m_ramesh')!;
-    const midDate = rameshDaily[rameshDaily.length - 10].date;
-    const baselineClean = evaluateStressSignalsFromSeries({
-      merchantId: 'm_ramesh',
-      asOfDate: rameshDaily[rameshDaily.length - 1].date,
-      daily: rameshDaily,
-      closedDays: [],
-      priorStressDates: new Set([midDate]),
-      recentDraws7d: 0,
-      consecArrears: 0,
-      lineUtilization: 0.4,
-      policy,
-    }).baselineWd;
-    assert.ok(baselineClean > 0, 'Frozen baseline computed cleanly');
+    const iso = new AdaptiveCreditStore(false, ':memory:');
+    try {
+      const rameshDaily = iso.settlements.get('m_ramesh')!;
+      const midDate = rameshDaily[rameshDaily.length - 10].date;
+      const baselineClean = evaluateStressSignalsFromSeries({
+        merchantId: 'm_ramesh',
+        asOfDate: rameshDaily[rameshDaily.length - 1].date,
+        daily: rameshDaily,
+        closedDays: [],
+        priorStressDates: new Set([midDate]),
+        recentDraws7d: 0,
+        consecArrears: 0,
+        lineUtilization: 0.4,
+        policy,
+      }).baselineWd;
+      assert.ok(baselineClean > 0, 'Frozen baseline computed cleanly');
+    } finally {
+      iso.close();
+    }
 
     const ev1 = scanMerchantStress('m_gopal');
     const ev2 = scanMerchantStress('m_gopal');

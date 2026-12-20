@@ -1,26 +1,48 @@
-import { runAllAcceptanceTests } from '../src/server/acceptanceTests.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 async function main() {
-  const result = await runAllAcceptanceTests();
+  let tmpDir: string | null = null;
+  if (!process.env.SQLITE_DB_PATH) {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amc-acceptance-'));
+    process.env.SQLITE_DB_PATH = path.join(tmpDir, 'acceptance.db');
+  }
 
-  const rows = result.tests.map((t) => ({
-    ID: t.id,
-    Category: t.category,
-    Status: t.passed ? 'PASS' : 'FAIL',
-    Name: t.name,
-    Details: t.details.length > 90 ? `${t.details.slice(0, 87)}...` : t.details,
-  }));
+  let storeToClose: { close: () => void } | null = null;
+  try {
+    const [{ runAllAcceptanceTests }, { store }] = await Promise.all([
+      import('../src/server/acceptanceTests.ts'),
+      import('../src/server/store.ts'),
+    ]);
+    storeToClose = store;
 
-  console.table(rows);
-  console.log(
-    `\nAcceptance Summary: ${result.summary.passed}/${result.summary.total} passed, ${result.summary.failed} failed`
-  );
+    const result = await runAllAcceptanceTests();
 
-  if (result.summary.failed > 0) {
-    for (const f of result.tests.filter((t) => !t.passed)) {
-      console.error(`FAIL [${f.id}] ${f.name}: ${f.details}`);
+    const rows = result.tests.map((t) => ({
+      ID: t.id,
+      Category: t.category,
+      Status: t.passed ? 'PASS' : 'FAIL',
+      Name: t.name,
+      Details: t.details.length > 90 ? `${t.details.slice(0, 87)}...` : t.details,
+    }));
+
+    console.table(rows);
+    console.log(
+      `\nAcceptance Summary: ${result.summary.passed}/${result.summary.total} passed, ${result.summary.failed} failed`
+    );
+
+    if (result.summary.failed > 0) {
+      for (const f of result.tests.filter((t) => !t.passed)) {
+        console.error(`FAIL [${f.id}] ${f.name}: ${f.details}`);
+      }
+      process.exitCode = 1;
     }
-    process.exit(1);
+  } finally {
+    storeToClose?.close();
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 }
 

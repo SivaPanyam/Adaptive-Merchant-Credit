@@ -12,6 +12,66 @@ export type RiskBand = 'A' | 'B' | 'C' | 'D' | 'E';
 
 export type LineStatus = 'active' | 'holiday' | 'frozen' | 'closed' | 'not_eligible';
 
+export type CollectionMode = 'settle_then_sweep' | 'deduct_at_source';
+
+export interface CollectionConfig {
+  notification_lag_hours: number;
+  max_debit_per_attempt_paise: number;
+  max_debits_per_day: number;
+  max_retries: number;
+  retry_backoff_hours: number;
+  rail: 'upi_autopay' | 'enach';
+}
+
+export type MandateCollectionStatus =
+  | 'due_computed'
+  | 'notified'
+  | 'debit_attempted'
+  | 'collected'
+  | 'failed'
+  | 'retried'
+  | 'cancelled';
+
+export type MandateFailureReason =
+  | 'insufficient_funds'
+  | 'bank_timeout'
+  | 'balance_moved_out'
+  | 'mandate_revoked'
+  | 'account_frozen'
+  | 'consent_revoked'
+  | 'debit_cap_exceeded'
+  | 'daily_limit_reached'
+  | 'pre_notification_lag_violation';
+
+export interface MandateCollectionRecord {
+  id: string;
+  run_key: string; // `${line_id}:${due_date}`
+  line_id: string;
+  merchant_id: string;
+  lender_id: string;
+  mandate_id: string;
+  rail: 'upi_autopay' | 'enach';
+  due_date: string; // YYYY-MM-DD (day t)
+  amount_paise: number;
+  status: MandateCollectionStatus;
+  notified_at_iso: string | null;
+  earliest_debit_at_iso: string | null;
+  debit_attempted_at_iso: string | null;
+  settled_at_iso: string | null;
+  value_date: string | null; // YYYY-MM-DD when settled
+  attempt_count: number;
+  max_retries: number;
+  next_retry_at_iso: string | null;
+  failure_reason: MandateFailureReason | null;
+  cancelled_reason: string | null;
+  arrears_booked: boolean;
+  arrears_amount_paise: number;
+  utr_mock: string | null;
+  idempotency_key: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export type MerchantArchetype =
   | 'stable_kirana'
   | 'street_food'
@@ -32,6 +92,7 @@ export interface PolicyBandConfig {
 }
 
 export interface PolicyConfig {
+  schema_version?: number;
   version: number;
   region: string;
   lender_id: string;
@@ -98,6 +159,8 @@ export interface PolicyConfig {
     stepdown_bps: number;
   };
   dlg_cap_percent: number;
+  collection_mode: CollectionMode;
+  collection: CollectionConfig;
   economics: EconomicsConfig;
 }
 
@@ -109,7 +172,6 @@ export interface EconomicsConfig {
   lgd: number; // Loss Given Default in (0, 1]
   platform_fee_share_pct: number; // LSP share of interest + fee income in [0, 1]
   origination_fee_pct: number; // Processing fee % of principal (disclosed in KFS)
-  mandate_recovery_rate_on_leakage?: number; // Optional eNACH/AutoPay fallback capture share on diverted sales (0..1)
 }
 
 export interface MerchantFairnessAttributes {
@@ -347,7 +409,7 @@ export interface RepaymentRun {
   collected: number;
   shortfall_to_arrears: number;
   arrears_after: number;
-  status: 'paid' | 'partial' | 'paused_holiday' | 'paused_zero_sales' | 'no_balance';
+  status: 'paid' | 'partial' | 'paused_holiday' | 'paused_zero_sales' | 'no_balance' | 'scheduled_sweep';
   rule_trace_json: {
     band_share: number;
     share_amt: number;
@@ -357,6 +419,11 @@ export interface RepaymentRun {
     outstanding_before: number;
     capped_by_settlement: boolean;
     reason_key: string;
+    collection_mode?: CollectionMode;
+    scheduled_debit_paise?: number;
+    capped_by_mandate_limit?: boolean;
+    excess_over_debit_cap_paise?: number;
+    mandate_collection_id?: string;
   };
 }
 
@@ -601,7 +668,14 @@ export interface SimulatorParams {
     cover_days?: number;
     stepdown_bps?: number;
     origination_fee_pct?: number;
-    mandate_recovery_rate_on_leakage?: number;
+    collection_mode_override?: CollectionMode;
+    notification_lag_hours_override?: number;
+    max_debit_per_attempt_paise_override?: number;
+    max_retries_override?: number;
+    sweep_bank_timeout_prob?: number;
+    sweep_balance_drain_prob?: number;
+    sweep_balance_drain_prob_shock?: number;
+    strategic_drain_prob_on_leakage?: number;
   };
 }
 
@@ -635,8 +709,22 @@ export interface SimulatorResult {
     cover_days: number;
     stepdown_bps: number;
     origination_fee_pct: number;
-    mandate_recovery_rate_on_leakage: number;
+    collection_mode: CollectionMode;
+    notification_lag_hours: number;
+    max_debit_per_attempt_paise: number;
     horizon_days: number;
+  };
+  sweep_metrics?: {
+    collection_mode: CollectionMode;
+    total_notices: number;
+    total_attempts: number;
+    collected_count: number;
+    failed_count: number;
+    retried_count: number;
+    failure_rate_pct: number;
+    drain_failures: number;
+    cap_hit_days: number;
+    avg_lag_hours: number;
   };
   summary: {
     fixed_missed_days_avg: number;

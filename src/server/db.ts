@@ -13,6 +13,7 @@ import type {
   HolidayEventRecord,
   KFSDocument,
   LedgerEntry,
+  MandateCollectionRecord,
   Merchant,
   MerchantFairnessAttributes,
   MessageRecord,
@@ -24,6 +25,11 @@ import type {
   TransactionRecord,
 } from '../shared/types.ts';
 import type { TrainedRiskBundle } from './riskEngine.ts';
+import {
+  migrateAndValidatePolicy,
+  migratePolicyYamlIfLegacy,
+  POLICY_SCHEMA_VERSION,
+} from './policyEngine.ts';
 
 export interface OutboxRecord {
   id: string;
@@ -52,6 +58,7 @@ export interface PersistedStoreState {
   draws: DrawRecord[];
   ledger: readonly LedgerEntry[];
   repaymentRuns: RepaymentRun[];
+  mandateCollections: MandateCollectionRecord[];
   holidayEvents: HolidayEventRecord[];
   stressEvents: StressEvent[];
   cases: CaseRecord[];
@@ -65,11 +72,39 @@ export interface PersistedStoreState {
   riskModel: TrainedRiskBundle;
 }
 
-export const SQLITE_STORE_SCHEMA_VERSION = 7;
+export interface StoreMigrationInfo {
+  needed: boolean;
+  fromStoreVersion: number;
+  toStoreVersion: number;
+  policyMigrated: boolean;
+  policyFromVersion: number;
+  policyToVersion: number;
+  policyVersionsMigrated: number;
+}
+
+export interface LoadedStoreState extends PersistedStoreState {
+  migration: StoreMigrationInfo;
+}
+
+export const SQLITE_STORE_SCHEMA_VERSION = 9;
+export const MIN_SUPPORTED_STORE_SCHEMA_VERSION = 7;
+
+export type StoreSchemaErrorCode = 'STORE_SCHEMA_UNSUPPORTED_VERSION' | 'STORE_STATE_CORRUPT';
+
+export class StoreSchemaError extends Error {
+  readonly code: StoreSchemaErrorCode;
+
+  constructor(code: StoreSchemaErrorCode, message: string) {
+    super(message);
+    this.name = 'StoreSchemaError';
+    this.code = code;
+  }
+}
 
 export class SqlitePersistence {
   readonly db: Database.Database;
   readonly dbPath: string;
+  private closed = false;
 
   constructor(dbPath = process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), '.data', 'adaptive_credit.db')) {
     this.dbPath = dbPath;
@@ -82,6 +117,18 @@ export class SqlitePersistence {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.runMigrations();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      if (this.db.open) {
+        this.db.close();
+      }
+    } catch {
+      // Idempotent close
+    }
   }
 
   private runMigrations() {
@@ -272,6 +319,25 @@ export class SqlitePersistence {
           );
         `,
       },
+      {
+        version: 2,
+        name: 'add_mandate_collections_table',
+        sql: `
+          CREATE TABLE IF NOT EXISTS mandate_collections (
+            id TEXT PRIMARY KEY,
+            run_key TEXT NOT NULL,
+            line_id TEXT NOT NULL,
+            merchant_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            earliest_debit_at_iso TEXT,
+            data_json TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_mandate_col_merchant_status ON mandate_collections(merchant_id, status);
+          CREATE INDEX IF NOT EXISTS idx_mandate_col_run_key ON mandate_collections(run_key);
+          CREATE INDEX IF NOT EXISTS idx_mandate_col_earliest ON mandate_collections(status, earliest_debit_at_iso);
+        `,
+      },
     ];
 
     for (const mig of migrations) {
@@ -287,99 +353,185 @@ export class SqlitePersistence {
     }
   }
 
-  hasValidState(): boolean {
-    const row = this.db
-      .prepare('SELECT value_json FROM meta_kv WHERE key = ?')
-      .get('store_schema_version') as { value_json: string } | undefined;
-    if (!row) return false;
+  private parseJsonOrCorrupt<T>(rawJson: string, label: string): T {
     try {
-      return Number(JSON.parse(row.value_json)) === SQLITE_STORE_SCHEMA_VERSION;
-    } catch {
-      return false;
+      return JSON.parse(rawJson) as T;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new StoreSchemaError('STORE_STATE_CORRUPT', `Malformed JSON in ${label}: ${msg}`);
     }
   }
 
-  loadState(): PersistedStoreState | null {
-    if (!this.hasValidState()) return null;
-    try {
-      const readKv = (key: string) => {
-        const row = this.db.prepare('SELECT value_json FROM meta_kv WHERE key = ?').get(key) as
-          | { value_json: string }
-          | undefined;
-        return row ? JSON.parse(row.value_json) : null;
-      };
-      const activePolicy = readKv('active_policy') as PolicyConfig | null;
-      const riskModel = readKv('risk_model') as TrainedRiskBundle | null;
-      if (!activePolicy || !riskModel) return null;
-
-      const merchants = (this.db.prepare('SELECT id, data_json FROM merchants').all() as Array<{ id: string; data_json: string }>)
-        .map((r) => [r.id, JSON.parse(r.data_json) as Merchant] as [string, Merchant]);
-
-      const fairnessAttributes = (
-        this.db.prepare('SELECT merchant_id, data_json FROM fairness_attributes').all() as Array<{
-          merchant_id: string;
-          data_json: string;
-        }>
-      ).map((r) => [r.merchant_id, JSON.parse(r.data_json) as MerchantFairnessAttributes] as [string, MerchantFairnessAttributes]);
-
-      const settRows = this.db
-        .prepare('SELECT merchant_id, data_json FROM settlements_daily ORDER BY merchant_id, date')
-        .all() as Array<{ merchant_id: string; data_json: string }>;
-      const settlementsMap = new Map<string, SettlementDaily[]>();
-      for (const r of settRows) {
-        const arr = settlementsMap.get(r.merchant_id) ?? [];
-        arr.push(JSON.parse(r.data_json) as SettlementDaily);
-        settlementsMap.set(r.merchant_id, arr);
+  private readKvStrict<T>(key: string, required: true): T;
+  private readKvStrict<T>(key: string, required: false): T | null;
+  private readKvStrict<T>(key: string, required: boolean): T | null {
+    const row = this.db.prepare('SELECT value_json FROM meta_kv WHERE key = ?').get(key) as
+      | { value_json: string }
+      | undefined;
+    if (!row) {
+      if (required) {
+        throw new StoreSchemaError('STORE_STATE_CORRUPT', `Missing required meta_kv entry '${key}'.`);
       }
-
-      const parseList = <T>(sql: string): T[] =>
-        (this.db.prepare(sql).all() as Array<{ data_json: string }>).map((r) => JSON.parse(r.data_json) as T);
-
-      const lines = (
-        this.db.prepare('SELECT merchant_id, data_json FROM credit_lines').all() as Array<{
-          merchant_id: string;
-          data_json: string;
-        }>
-      ).map((r) => [r.merchant_id, JSON.parse(r.data_json) as CreditLine] as [string, CreditLine]);
-
-      const fraudFlags = (
-        this.db.prepare('SELECT merchant_id, data_json FROM fraud_flags').all() as Array<{
-          merchant_id: string;
-          data_json: string;
-        }>
-      ).map((r) => [r.merchant_id, JSON.parse(r.data_json) as FraudFlagRecord] as [string, FraudFlagRecord]);
-
-      const kfsDocuments = (
-        this.db.prepare('SELECT id, data_json FROM kfs_documents').all() as Array<{ id: string; data_json: string }>
-      ).map((r) => [r.id, JSON.parse(r.data_json) as KFSDocument] as [string, KFSDocument]);
-
-      return {
-        schemaVersion: SQLITE_STORE_SCHEMA_VERSION,
-        merchants,
-        fairnessAttributes,
-        settlements: Array.from(settlementsMap.entries()),
-        transactions: parseList<TransactionRecord>('SELECT data_json FROM transactions'),
-        consents: parseList<ConsentRecord>('SELECT data_json FROM consents'),
-        decisions: parseList<DecisionRecord>('SELECT data_json FROM decisions'),
-        lines,
-        draws: parseList<DrawRecord>('SELECT data_json FROM draws'),
-        ledger: parseList<LedgerEntry>('SELECT data_json FROM ledger_entries ORDER BY rowid'),
-        repaymentRuns: parseList<RepaymentRun>('SELECT data_json FROM repayment_runs'),
-        holidayEvents: parseList<HolidayEventRecord>('SELECT data_json FROM holiday_events'),
-        stressEvents: parseList<StressEvent>('SELECT data_json FROM stress_events'),
-        cases: parseList<CaseRecord>('SELECT data_json FROM cases'),
-        messages: parseList<MessageRecord>('SELECT data_json FROM messages'),
-        closedDays: parseList<ClosedDayRecord>('SELECT data_json FROM closed_days'),
-        fraudFlags,
-        kfsDocuments,
-        policyVersions: parseList<PolicyVersionRecord>('SELECT data_json FROM policy_versions ORDER BY version'),
-        auditLog: parseList<AuditLogEntry>('SELECT data_json FROM audit_log ORDER BY seq'),
-        activePolicy,
-        riskModel,
-      };
-    } catch {
       return null;
     }
+    return this.parseJsonOrCorrupt<T>(row.value_json, `meta_kv.${key}`);
+  }
+
+  loadState(): LoadedStoreState | null {
+    const verRow = this.db
+      .prepare('SELECT value_json FROM meta_kv WHERE key = ?')
+      .get('store_schema_version') as { value_json: string } | undefined;
+
+    // Brand-new database: allow store to seed cleanly.
+    if (!verRow) {
+      return null;
+    }
+
+    const storeVer = this.parseJsonOrCorrupt<unknown>(verRow.value_json, 'meta_kv.store_schema_version');
+    if (typeof storeVer !== 'number' || !Number.isInteger(storeVer) || storeVer < 1) {
+      throw new StoreSchemaError(
+        'STORE_STATE_CORRUPT',
+        `Invalid store_schema_version value: ${JSON.stringify(storeVer)}.`
+      );
+    }
+    if (storeVer < MIN_SUPPORTED_STORE_SCHEMA_VERSION || storeVer > SQLITE_STORE_SCHEMA_VERSION) {
+      throw new StoreSchemaError(
+        'STORE_SCHEMA_UNSUPPORTED_VERSION',
+        `Unsupported store_schema_version ${storeVer} (supported: ${MIN_SUPPORTED_STORE_SCHEMA_VERSION}..${SQLITE_STORE_SCHEMA_VERSION}).`
+      );
+    }
+
+    const rawActivePolicy = this.readKvStrict<unknown>('active_policy', true);
+    const riskModel = this.readKvStrict<TrainedRiskBundle>('risk_model', true);
+    if (!riskModel || typeof riskModel !== 'object' || Array.isArray(riskModel)) {
+      throw new StoreSchemaError('STORE_STATE_CORRUPT', 'Invalid persisted risk_model object in meta_kv.');
+    }
+
+    const storedPolicyVerRaw = this.readKvStrict<unknown>('policy_schema_version', false);
+    const storedPolicyVer = storedPolicyVerRaw === null ? undefined : (storedPolicyVerRaw as number);
+
+    // Let PolicySchemaError propagate without catching or reseeding.
+    const policyMig = migrateAndValidatePolicy(rawActivePolicy, storedPolicyVer);
+
+    const merchants = (
+      this.db.prepare('SELECT id, data_json FROM merchants').all() as Array<{ id: string; data_json: string }>
+    ).map((r) => [r.id, this.parseJsonOrCorrupt<Merchant>(r.data_json, `merchants[${r.id}]`)] as [string, Merchant]);
+
+    const fairnessAttributes = (
+      this.db.prepare('SELECT merchant_id, data_json FROM fairness_attributes').all() as Array<{
+        merchant_id: string;
+        data_json: string;
+      }>
+    ).map(
+      (r) =>
+        [
+          r.merchant_id,
+          this.parseJsonOrCorrupt<MerchantFairnessAttributes>(r.data_json, `fairness_attributes[${r.merchant_id}]`),
+        ] as [string, MerchantFairnessAttributes]
+    );
+
+    const settRows = this.db
+      .prepare('SELECT merchant_id, data_json FROM settlements_daily ORDER BY merchant_id, date')
+      .all() as Array<{ merchant_id: string; data_json: string }>;
+    const settlementsMap = new Map<string, SettlementDaily[]>();
+    for (const r of settRows) {
+      const arr = settlementsMap.get(r.merchant_id) ?? [];
+      arr.push(this.parseJsonOrCorrupt<SettlementDaily>(r.data_json, `settlements_daily[${r.merchant_id}]`));
+      settlementsMap.set(r.merchant_id, arr);
+    }
+
+    const parseList = <T>(sql: string, tableName: string): T[] =>
+      (this.db.prepare(sql).all() as Array<{ data_json: string }>).map((r, idx) =>
+        this.parseJsonOrCorrupt<T>(r.data_json, `${tableName}[${idx}]`)
+      );
+
+    const lines = (
+      this.db.prepare('SELECT merchant_id, data_json FROM credit_lines').all() as Array<{
+        merchant_id: string;
+        data_json: string;
+      }>
+    ).map(
+      (r) =>
+        [r.merchant_id, this.parseJsonOrCorrupt<CreditLine>(r.data_json, `credit_lines[${r.merchant_id}]`)] as [
+          string,
+          CreditLine,
+        ]
+    );
+
+    const fraudFlags = (
+      this.db.prepare('SELECT merchant_id, data_json FROM fraud_flags').all() as Array<{
+        merchant_id: string;
+        data_json: string;
+      }>
+    ).map(
+      (r) =>
+        [r.merchant_id, this.parseJsonOrCorrupt<FraudFlagRecord>(r.data_json, `fraud_flags[${r.merchant_id}]`)] as [
+          string,
+          FraudFlagRecord,
+        ]
+    );
+
+    const kfsDocuments = (
+      this.db.prepare('SELECT id, data_json FROM kfs_documents').all() as Array<{ id: string; data_json: string }>
+    ).map((r) => [r.id, this.parseJsonOrCorrupt<KFSDocument>(r.data_json, `kfs_documents[${r.id}]`)] as [string, KFSDocument]);
+
+    const rawPolicyVersions = parseList<PolicyVersionRecord>(
+      'SELECT data_json FROM policy_versions ORDER BY version',
+      'policy_versions'
+    );
+    let policyVersionsMigrated = 0;
+    const policyVersions = rawPolicyVersions.map((pv) => {
+      const res = migratePolicyYamlIfLegacy(pv.yaml, `policy_versions[v${pv.version}]`);
+      if (res.migrated) {
+        policyVersionsMigrated += 1;
+        return { ...pv, yaml: res.yaml };
+      }
+      return pv;
+    });
+
+    const migrationNeeded =
+      storeVer !== SQLITE_STORE_SCHEMA_VERSION ||
+      policyMig.migrated ||
+      policyVersionsMigrated > 0 ||
+      storedPolicyVer !== POLICY_SCHEMA_VERSION;
+
+    return {
+      schemaVersion: SQLITE_STORE_SCHEMA_VERSION,
+      merchants,
+      fairnessAttributes,
+      settlements: Array.from(settlementsMap.entries()),
+      transactions: parseList<TransactionRecord>('SELECT data_json FROM transactions', 'transactions'),
+      consents: parseList<ConsentRecord>('SELECT data_json FROM consents', 'consents'),
+      decisions: parseList<DecisionRecord>('SELECT data_json FROM decisions', 'decisions'),
+      lines,
+      draws: parseList<DrawRecord>('SELECT data_json FROM draws', 'draws'),
+      ledger: parseList<LedgerEntry>('SELECT data_json FROM ledger_entries ORDER BY rowid', 'ledger_entries'),
+      repaymentRuns: parseList<RepaymentRun>('SELECT data_json FROM repayment_runs', 'repayment_runs'),
+      mandateCollections: parseList<MandateCollectionRecord>(
+        'SELECT data_json FROM mandate_collections',
+        'mandate_collections'
+      ),
+      holidayEvents: parseList<HolidayEventRecord>('SELECT data_json FROM holiday_events', 'holiday_events'),
+      stressEvents: parseList<StressEvent>('SELECT data_json FROM stress_events', 'stress_events'),
+      cases: parseList<CaseRecord>('SELECT data_json FROM cases', 'cases'),
+      messages: parseList<MessageRecord>('SELECT data_json FROM messages', 'messages'),
+      closedDays: parseList<ClosedDayRecord>('SELECT data_json FROM closed_days', 'closed_days'),
+      fraudFlags,
+      kfsDocuments,
+      policyVersions,
+      auditLog: parseList<AuditLogEntry>('SELECT data_json FROM audit_log ORDER BY seq', 'audit_log'),
+      activePolicy: policyMig.policy,
+      riskModel,
+      migration: {
+        needed: migrationNeeded,
+        fromStoreVersion: storeVer,
+        toStoreVersion: SQLITE_STORE_SCHEMA_VERSION,
+        policyMigrated: policyMig.migrated,
+        policyFromVersion: policyMig.fromVersion,
+        policyToVersion: policyMig.toVersion,
+        policyVersionsMigrated,
+      },
+    };
   }
 
   saveStateAtomic(state: PersistedStoreState) {
@@ -396,6 +548,7 @@ export class SqlitePersistence {
         'draws',
         'ledger_entries',
         'repayment_runs',
+        'mandate_collections',
         'holiday_events',
         'stress_events',
         'cases',
@@ -513,6 +666,22 @@ export class SqlitePersistence {
         insRun.run(r.run_key, r.line_id, r.merchant_id, r.date, r.state, JSON.stringify(r));
       }
 
+      const insMnd = this.db.prepare(
+        'INSERT INTO mandate_collections (id, run_key, line_id, merchant_id, status, due_date, earliest_debit_at_iso, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      );
+      for (const c of state.mandateCollections) {
+        insMnd.run(
+          c.id,
+          c.run_key,
+          c.line_id,
+          c.merchant_id,
+          c.status,
+          c.due_date,
+          c.earliest_debit_at_iso,
+          JSON.stringify(c)
+        );
+      }
+
       const insHol = this.db.prepare(
         'INSERT INTO holiday_events (id, merchant_id, status, start_date, end_date, data_json) VALUES (?, ?, ?, ?, ?, ?)'
       );
@@ -582,6 +751,11 @@ export class SqlitePersistence {
       upsertKv.run('active_policy', JSON.stringify(state.activePolicy), now);
       upsertKv.run('risk_model', JSON.stringify(state.riskModel), now);
       upsertKv.run('store_schema_version', JSON.stringify(SQLITE_STORE_SCHEMA_VERSION), now);
+      upsertKv.run(
+        'policy_schema_version',
+        JSON.stringify(state.activePolicy.schema_version ?? POLICY_SCHEMA_VERSION),
+        now
+      );
     });
     tx();
   }

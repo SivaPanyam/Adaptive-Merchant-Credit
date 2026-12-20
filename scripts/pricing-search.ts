@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadDefaultPolicyYaml, parsePolicyYaml } from '../src/server/policyEngine.ts';
 import { runCreditBehaviourSimulation } from '../src/server/simulator.ts';
-import type { SimulatorScenario } from '../src/shared/types.ts';
+import type { CollectionMode, SimulatorScenario } from '../src/shared/types.ts';
 
 function mulberry32(seed: number) {
   let a = seed >>> 0;
@@ -52,7 +52,7 @@ function evaluateTuple(params: {
   merchantCount: number;
   seeds: number[];
   operating_cost_ratio?: number;
-  mandate_recovery_rate_on_leakage?: number;
+  collection_mode_override?: CollectionMode;
   origination_fee_pct?: number;
 }): GridResult {
   const {
@@ -65,7 +65,7 @@ function evaluateTuple(params: {
     merchantCount,
     seeds,
     operating_cost_ratio,
-    mandate_recovery_rate_on_leakage,
+    collection_mode_override,
     origination_fee_pct,
   } = params;
 
@@ -92,7 +92,7 @@ function evaluateTuple(params: {
             share,
             cover_days,
             stepdown_bps,
-            mandate_recovery_rate_on_leakage,
+            collection_mode_override,
             origination_fee_pct,
           },
         },
@@ -237,7 +237,7 @@ function main() {
     seeds,
   });
 
-  // Failure Case 1: strategic_leakage (comparing pure QR vs eNACH/AutoPay fallback mandate recovery)
+  // Failure Case 1: strategic_leakage (comparing settle_then_sweep drain risk vs deduct_at_source [CONFIRM] & low drain)
   const leakBase = runCreditBehaviourSimulation(
     {
       shock_depth_pct: 65,
@@ -261,7 +261,7 @@ function main() {
     },
     policy
   );
-  const leakWithMandate70 = runCreditBehaviourSimulation(
+  const leakLowDrain = runCreditBehaviourSimulation(
     {
       shock_depth_pct: 65,
       shock_length_days: 7,
@@ -274,12 +274,12 @@ function main() {
         share: best.share,
         cover_days: best.cover_days,
         stepdown_bps: best.stepdown_bps,
-        mandate_recovery_rate_on_leakage: 0.70,
+        strategic_drain_prob_on_leakage: 0.25,
       },
     },
     policy
   );
-  const leakWithMandate90 = runCreditBehaviourSimulation(
+  const leakDeductSource = runCreditBehaviourSimulation(
     {
       shock_depth_pct: 65,
       shock_length_days: 7,
@@ -292,7 +292,7 @@ function main() {
         share: best.share,
         cover_days: best.cover_days,
         stepdown_bps: best.stepdown_bps,
-        mandate_recovery_rate_on_leakage: 0.90,
+        collection_mode_override: 'deduct_at_source',
       },
     },
     policy
@@ -329,7 +329,7 @@ function main() {
     },
     policy
   );
-  const op60BestWithMandate = runCreditBehaviourSimulation(
+  const op60DeductSource = runCreditBehaviourSimulation(
     {
       shock_depth_pct: 65,
       shock_length_days: 7,
@@ -343,7 +343,7 @@ function main() {
         share: best.share,
         cover_days: best.cover_days,
         stepdown_bps: best.stepdown_bps,
-        mandate_recovery_rate_on_leakage: 0.80,
+        collection_mode_override: 'deduct_at_source',
       },
     },
     policy
@@ -369,7 +369,7 @@ function main() {
     `| Loss Given Default (LGD) | ${(econ.lgd * 100).toFixed(1)}% | Applied to defaulted + matured-unpaid principal \`[CONFIRM]\` |`,
     `| Platform / LSP fee share | ${(econ.platform_fee_share_pct * 100).toFixed(1)}% | Share of interest + fee income paid out \`[CONFIRM]\` |`,
     `| Origination / processing fee | ${(econ.origination_fee_pct * 100).toFixed(2)}% | Upfront fee disclosed in KFS \`[CONFIRM]\` |`,
-    `| Mandate recovery on leakage (default) | ${((econ.mandate_recovery_rate_on_leakage ?? 0) * 100).toFixed(0)}% | 0% = pure primary QR collection |`,
+    `| Collection mode & rail | \`${policy.collection_mode}\` (${policy.collection.rail}) | ${policy.collection.notification_lag_hours}h notice lag, ₹${(policy.collection.max_debit_per_attempt_paise / 100).toLocaleString('en-IN')}/attempt cap, ${policy.collection.max_debits_per_day}/day \`[CONFIRM]\` |`,
     '',
     'Contribution margin formula per merchant:',
     '',
@@ -412,28 +412,28 @@ function main() {
 
   lines.push(
     '',
-    '## 4. Retained Failure Cases & What Fixes Them (or Honest Gaps)',
+    '## 4. Retained Failure Cases & Settle-Then-Sweep Dynamics',
     '',
     '### Failure Case A: `strategic_leakage` (62% of merchants divert 92% of sales off primary QR)',
     '',
-    '| Variant | Fixed CM (INR) | Adaptive+Agent CM (INR) | Adaptive+Agent Loss % | Beats Fixed? |',
-    '|---|---:|---:|---:|---|',
-    `| Default policy (24% APR, 0% mandate fallback) | ₹${leakBase.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakBase.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakBase.summary.adaptive_agent_credit_loss_pct}% | ${leakBase.summary.adaptive_agent_contribution_margin_inr > leakBase.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
-    `| Price hike only (36% APR, 25% share, 3% fee, 0% mandate) | ₹${leakHighAprOnly.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakHighAprOnly.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakHighAprOnly.summary.adaptive_agent_credit_loss_pct}% | ${leakHighAprOnly.summary.adaptive_agent_contribution_margin_inr > leakHighAprOnly.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
-    `| Best pricing + **70% eNACH/AutoPay fallback** (7d detection lag) | ₹${leakWithMandate70.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakWithMandate70.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakWithMandate70.summary.adaptive_agent_credit_loss_pct}% | ${leakWithMandate70.summary.adaptive_agent_contribution_margin_inr > leakWithMandate70.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
-    `| Best pricing + **90% eNACH/AutoPay fallback** (7d detection lag) | ₹${leakWithMandate90.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakWithMandate90.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakWithMandate90.summary.adaptive_agent_credit_loss_pct}% | ${leakWithMandate90.summary.adaptive_agent_contribution_margin_inr > leakWithMandate90.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    '| Variant | Fixed CM (INR) | Adaptive+Agent CM (INR) | Adaptive+Agent Loss % | Sweep Failure % | Beats Fixed? |',
+    '|---|---:|---:|---:|---:|---|',
+    `| Default policy (24% APR, \`${policy.collection_mode}\`, 85% strategic drain) | ₹${leakBase.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakBase.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakBase.summary.adaptive_agent_credit_loss_pct}% | ${leakBase.sweep_metrics?.failure_rate_pct ?? 0}% | ${leakBase.summary.adaptive_agent_contribution_margin_inr > leakBase.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    `| Price hike only (36% APR, 25% share, 3% fee, \`${policy.collection_mode}\`) | ₹${leakHighAprOnly.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakHighAprOnly.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakHighAprOnly.summary.adaptive_agent_credit_loss_pct}% | ${leakHighAprOnly.sweep_metrics?.failure_rate_pct ?? 0}% | ${leakHighAprOnly.summary.adaptive_agent_contribution_margin_inr > leakHighAprOnly.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    `| Best pricing + low strategic balance drain (25%) | ₹${leakLowDrain.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakLowDrain.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakLowDrain.summary.adaptive_agent_credit_loss_pct}% | ${leakLowDrain.sweep_metrics?.failure_rate_pct ?? 0}% | ${leakLowDrain.summary.adaptive_agent_contribution_margin_inr > leakLowDrain.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    `| Best pricing + \`deduct_at_source\` [CONFIRM: may not be permitted] | ₹${leakDeductSource.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${leakDeductSource.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${leakDeductSource.summary.adaptive_agent_credit_loss_pct}% | 0% | ${leakDeductSource.summary.adaptive_agent_contribution_margin_inr > leakDeductSource.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
     '',
-    `**Honest diagnosis**: Pure pricing **cannot** fix \`strategic_leakage\` — raising APR to 36% with 0% mandate fallback yields **₹${leakHighAprOnly.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}** CM (${leakHighAprOnly.summary.adaptive_agent_credit_loss_pct}% loss). Even a **70%–90% eNACH/AutoPay fallback** that waits 7 days (day 17) still leaves CM at **₹${leakWithMandate70.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}** (${leakWithMandate70.summary.adaptive_agent_credit_loss_pct}% loss) because the 5-day unified default rule trips *before* the mandate activates. Fixing \`strategic_leakage\` therefore requires **both** a backup bank mandate **and** faster (<5d) leakage detection / pre-active AutoPay sweep. On \`mixed_shock\` with 14% structural decline, pricing alone also fails (**₹${bestOnMixed.mean_cm_inr.toLocaleString('en-IN')}** CM); screening out declining merchants at underwriting is required.`,
+    `**Honest diagnosis**: Pure pricing **cannot** fix \`strategic_leakage\` — raising APR to 36% under \`${policy.collection_mode}\` yields **₹${leakHighAprOnly.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}** CM (${leakHighAprOnly.summary.adaptive_agent_credit_loss_pct}% loss, ${leakHighAprOnly.sweep_metrics?.failure_rate_pct ?? 0}% sweep failure rate) because merchants move cash out before the 24h-lagged sweep and QR share sees only 8% of sales. On \`mixed_shock\` with 14% structural decline, pricing alone yields **₹${bestOnMixed.mean_cm_inr.toLocaleString('en-IN')}** CM; screening out declining revenue trends at underwriting is required.`,
     '',
     '### Failure Case B: Generous-Margin Merchants (60% Operating-Cost Ratio under `mixed_shock`)',
     '',
     '| Variant | Fixed CM (INR) | Adaptive+Agent CM (INR) | Fixed Default % | Adaptive+Agent Loss % | Beats Fixed? |',
     '|---|---:|---:|---:|---:|---|',
-    `| Default policy (24% APR, 0% mandate fallback) | ₹${op60Base.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${op60Base.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${op60Base.summary.fixed_default_rate_pct}% | ${op60Base.summary.adaptive_agent_credit_loss_pct}% | ${op60Base.summary.adaptive_agent_contribution_margin_inr > op60Base.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
-    `| Best pricing (${(best.apr * 100).toFixed(0)}% APR, ${(best.share * 100).toFixed(0)}% share, ${best.cover_days}d cover) | ₹${op60Best.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${op60Best.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${op60Best.summary.fixed_default_rate_pct}% | ${op60Best.summary.adaptive_agent_credit_loss_pct}% | ${op60Best.summary.adaptive_agent_contribution_margin_inr > op60Best.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
-    `| Best pricing + **80% eNACH/AutoPay fallback** on leakage | ₹${op60BestWithMandate.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${op60BestWithMandate.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${op60BestWithMandate.summary.fixed_default_rate_pct}% | ${op60BestWithMandate.summary.adaptive_agent_credit_loss_pct}% | ${op60BestWithMandate.summary.adaptive_agent_contribution_margin_inr > op60BestWithMandate.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    `| Default policy (24% APR, \`${policy.collection_mode}\`) | ₹${op60Base.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${op60Base.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${op60Base.summary.fixed_default_rate_pct}% | ${op60Base.summary.adaptive_agent_credit_loss_pct}% | ${op60Base.summary.adaptive_agent_contribution_margin_inr > op60Base.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    `| Best pricing (${(best.apr * 100).toFixed(0)}% APR, ${(best.share * 100).toFixed(0)}% share, ${best.cover_days}d cover, \`${policy.collection_mode}\`) | ₹${op60Best.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${op60Best.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${op60Best.summary.fixed_default_rate_pct}% | ${op60Best.summary.adaptive_agent_credit_loss_pct}% | ${op60Best.summary.adaptive_agent_contribution_margin_inr > op60Best.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
+    `| Best pricing + \`deduct_at_source\` [CONFIRM: may not be permitted] | ₹${op60DeductSource.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')} | ₹${op60DeductSource.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} | ${op60DeductSource.summary.fixed_default_rate_pct}% | ${op60DeductSource.summary.adaptive_agent_credit_loss_pct}% | ${op60DeductSource.summary.adaptive_agent_contribution_margin_inr > op60DeductSource.summary.fixed_contribution_margin_inr ? 'YES' : 'NO'} |`,
     '',
-    `**Honest diagnosis**: When merchants have wide cash buffers (60% op-cost ratio), Fixed daily instalments rarely default on temporary shocks (**${op60Base.summary.fixed_default_rate_pct}%** default rate), so Fixed posts **₹${op60Base.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')}** CM vs Adaptive+Agent **₹${op60Base.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}** CM. Adding an 80% mandate fallback reduces Adaptive+Agent loss to **${op60BestWithMandate.summary.adaptive_agent_credit_loss_pct}%** (CM **₹${op60BestWithMandate.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}**), still slightly negative because of embedded \`structural_decline\` exposure. No single price lifts this cohort to clearly positive CM without tighter underwriting on declining revenue trends.`,
+    `**Honest diagnosis**: When merchants have wide cash buffers (60% op-cost ratio), Fixed CM is **₹${op60Base.summary.fixed_contribution_margin_inr.toLocaleString('en-IN')}** vs Adaptive+Agent **₹${op60Base.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')}** under \`${policy.collection_mode}\`. Even under \`deduct_at_source\` (₹${op60DeductSource.summary.adaptive_agent_contribution_margin_inr.toLocaleString('en-IN')} CM, ${op60DeductSource.summary.adaptive_agent_credit_loss_pct}% loss), embedded \`structural_decline\` exposure keeps loss elevated without trend-based underwriting.`,
     ''
   );
 

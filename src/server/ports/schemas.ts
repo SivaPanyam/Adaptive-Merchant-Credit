@@ -62,7 +62,15 @@ const EventPayloadSchemas: Record<CloudEventEnvelope['type'], z.ZodTypeAny> = {
       merchant_id: z.string().min(1),
       lender_id: z.string().min(1),
       amount_paise: z.number().int().min(0),
-      status: z.enum(['due_computed', 'notified', 'debit_attempted', 'collected', 'failed', 'retried']),
+      status: z.enum([
+        'due_computed',
+        'notified',
+        'debit_attempted',
+        'collected',
+        'failed',
+        'retried',
+        'cancelled',
+      ]),
     })
     .passthrough(),
   'in.amc.audit.recorded.v1': z

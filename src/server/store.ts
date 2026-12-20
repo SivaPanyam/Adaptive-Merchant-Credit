@@ -12,6 +12,8 @@ import type {
   KFSDocument,
   LanguageCode,
   LedgerEntry,
+  MandateCollectionRecord,
+  MandateFailureReason,
   Merchant,
   MerchantArchetype,
   MerchantFairnessAttributes,
@@ -23,9 +25,15 @@ import type {
   StressEvent,
   TransactionRecord,
 } from '../shared/types.ts';
-import { type Clock, daysBetweenIso, systemClock } from './clock.ts';
-import { type OutboxRecord, SqlitePersistence } from './db.ts';
-import type { MockDisbursalCollectAdapter } from './adapters.ts';
+import { type Clock, daysBetweenIso, isoDateInTimeZone, systemClock } from './clock.ts';
+import {
+  type OutboxRecord,
+  type PersistedStoreState,
+  SQLITE_STORE_SCHEMA_VERSION,
+  SqlitePersistence,
+  StoreSchemaError,
+} from './db.ts';
+import { MockDisbursalCollectAdapter } from './adapters.ts';
 import {
   buildTransactionGraphIndex,
   evaluateMerchantFraud,
@@ -35,8 +43,19 @@ import {
 } from './fraudEngine.ts';
 import { logger } from './logger.ts';
 import { analyzeSettlementLeakage } from './leakageDetector.ts';
-import { computeDailyRepaymentStep } from './ledgerEngine.ts';
-import { applyPolicyLineTransition, loadDefaultPolicyYaml, parsePolicyYaml } from './policyEngine.ts';
+import { applyCollectedPayment, computeDailyRepaymentStep } from './ledgerEngine.ts';
+import {
+  canAttemptMandateDebit,
+  createDueAndNotifyMandate,
+  isRetryableFailureReason,
+  transitionMandateCollection,
+} from './mandateEngine.ts';
+import {
+  applyPolicyLineTransition,
+  loadDefaultPolicyYaml,
+  parsePolicyYaml,
+  PolicySchemaError,
+} from './policyEngine.ts';
 import {
   buildFeatureVector,
   generatePathTrainingCohort,
@@ -116,6 +135,11 @@ export class AdaptiveCreditStore {
     outbox_retried_total: 0,
     reconciliation_mismatches_total: 0,
     late_chargebacks_restated_total: 0,
+    mandate_notices_created_total: 0,
+    mandate_debits_attempted_total: 0,
+    mandate_debits_collected_total: 0,
+    mandate_debits_failed_total: 0,
+    mandate_debits_retried_total: 0,
   };
 
   merchants = new Map<string, Merchant>();
@@ -131,6 +155,7 @@ export class AdaptiveCreditStore {
   ledger = new AppendOnlyStore<LedgerEntry>();
   private ledgerIdempIndex = new Set<string>();
   repaymentRuns: RepaymentRun[] = [];
+  mandateCollections: MandateCollectionRecord[] = [];
   holidayEvents: HolidayEventRecord[] = [];
   stressEvents: StressEvent[] = [];
   cases: CaseRecord[] = [];
@@ -148,11 +173,21 @@ export class AdaptiveCreditStore {
   graphIndex!: TransactionGraphIndex;
 
   constructor(loadFromSqlite = true, dbPath?: string) {
-    this.sqlite = new SqlitePersistence(dbPath);
-    if (loadFromSqlite && this.tryLoadSnapshot()) {
-      return;
+    const resolvedDbPath = dbPath ?? (loadFromSqlite ? undefined : ':memory:');
+    this.sqlite = new SqlitePersistence(resolvedDbPath);
+    try {
+      if (loadFromSqlite && this.tryLoadSnapshot()) {
+        return;
+      }
+      this.seedAll(20261214);
+    } catch (err) {
+      this.sqlite.close();
+      throw err;
     }
-    this.seedAll(20261214);
+  }
+
+  close(): void {
+    this.sqlite.close();
   }
 
   runInTransaction<T>(fn: () => T): T {
@@ -831,32 +866,37 @@ export class AdaptiveCreditStore {
     return active;
   }
 
+  private buildPersistedState(): PersistedStoreState {
+    return {
+      schemaVersion: SQLITE_STORE_SCHEMA_VERSION,
+      merchants: Array.from(this.merchants.entries()),
+      fairnessAttributes: Array.from(this.fairnessAttributes.entries()),
+      settlements: Array.from(this.settlements.entries()),
+      transactions: this.transactions,
+      consents: this.consents,
+      decisions: this.decisions,
+      lines: Array.from(this.lines.entries()),
+      draws: this.draws,
+      ledger: this.ledger.all(),
+      repaymentRuns: this.repaymentRuns,
+      mandateCollections: this.mandateCollections,
+      holidayEvents: this.holidayEvents,
+      stressEvents: this.stressEvents,
+      cases: this.cases,
+      messages: this.messages,
+      closedDays: this.closedDays,
+      fraudFlags: Array.from(this.fraudFlags.entries()),
+      kfsDocuments: Array.from(this.kfsDocuments.entries()),
+      policyVersions: this.policyVersions,
+      auditLog: this.auditLog.all(),
+      activePolicy: this.activePolicy,
+      riskModel: this.riskModel,
+    };
+  }
+
   saveSnapshot() {
     try {
-      this.sqlite.saveStateAtomic({
-        schemaVersion: 7,
-        merchants: Array.from(this.merchants.entries()),
-        fairnessAttributes: Array.from(this.fairnessAttributes.entries()),
-        settlements: Array.from(this.settlements.entries()),
-        transactions: this.transactions,
-        consents: this.consents,
-        decisions: this.decisions,
-        lines: Array.from(this.lines.entries()),
-        draws: this.draws,
-        ledger: this.ledger.all(),
-        repaymentRuns: this.repaymentRuns,
-        holidayEvents: this.holidayEvents,
-        stressEvents: this.stressEvents,
-        cases: this.cases,
-        messages: this.messages,
-        closedDays: this.closedDays,
-        fraudFlags: Array.from(this.fraudFlags.entries()),
-        kfsDocuments: Array.from(this.kfsDocuments.entries()),
-        policyVersions: this.policyVersions,
-        auditLog: this.auditLog.all(),
-        activePolicy: this.activePolicy,
-        riskModel: this.riskModel,
-      });
+      this.sqlite.saveStateAtomic(this.buildPersistedState());
     } catch (err) {
       logger.error({ err }, 'Failed saving atomic SQLite store state');
     }
@@ -876,6 +916,7 @@ export class AdaptiveCreditStore {
       this.lines = new Map(raw.lines);
       this.draws = raw.draws || [];
       this.repaymentRuns = raw.repaymentRuns || [];
+      this.mandateCollections = raw.mandateCollections || [];
       this.holidayEvents = raw.holidayEvents || [];
       this.stressEvents = raw.stressEvents || [];
       this.cases = raw.cases || [];
@@ -905,9 +946,35 @@ export class AdaptiveCreditStore {
       );
       this.isolationForest.fit(fraudVecs);
       this.rebuildPhoneDirectory();
+
+      if (raw.migration.needed) {
+        this.logAudit({
+          actor_type: 'system',
+          actor_id: 'schema_migrator',
+          action: 'policy.schema_migrated',
+          entity: 'meta_kv',
+          entity_id: 'active_policy',
+          before_json: {
+            store_schema_version: raw.migration.fromStoreVersion,
+            policy_schema_version: raw.migration.policyFromVersion,
+          },
+          after_json: {
+            store_schema_version: raw.migration.toStoreVersion,
+            policy_schema_version: raw.migration.policyToVersion,
+            policy_versions_migrated: raw.migration.policyVersionsMigrated,
+          },
+          trace_id: newTraceId(),
+        });
+        this.sqlite.saveStateAtomic(this.buildPersistedState());
+      }
+
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof PolicySchemaError || err instanceof StoreSchemaError) {
+        throw err;
+      }
+      logger.error({ err }, 'Failed loading SQLite snapshot');
+      throw err;
     }
   }
 
@@ -938,6 +1005,7 @@ export class AdaptiveCreditStore {
     this.ledger.clearForReset();
     this.ledgerIdempIndex.clear();
     this.repaymentRuns = [];
+    this.mandateCollections = [];
     this.holidayEvents = [];
     this.stressEvents = [];
     this.cases = [];
@@ -1715,6 +1783,16 @@ export class AdaptiveCreditStore {
       const dueDate = isoDateOffset(12 - line.max_tenure_days, this.clock);
       const drawId = newId('drw');
 
+      if (!this.hasActiveConsent(merchantId, 'auto_deduct')) {
+        this.grantConsent({
+          merchant_id: merchantId,
+          type: 'auto_deduct',
+          language: merchant.language_pref,
+          text_version: 'v1.0',
+          trace_id: traceId,
+        });
+      }
+
       line.outstanding_principal = drawAmt;
       line.available = Math.max(0, line.limit - drawAmt);
 
@@ -1752,7 +1830,17 @@ export class AdaptiveCreditStore {
 
       const recentDays = daily.slice(-11);
       for (const s of recentDays) {
-        this.applyDailyRepaymentForDate(merchantId, s.date, s.net_settlement);
+        if (this.activePolicy.collection_mode === 'settle_then_sweep') {
+          this.processMandateCollections({
+            nowIso: `${s.date}T15:35:00.000Z`,
+            merchantId,
+          });
+          this.applyDailyRepaymentForDate(merchantId, s.date, s.net_settlement, {
+            nowIso: `${s.date}T15:30:00.000Z`,
+          });
+        } else {
+          this.applyDailyRepaymentForDate(merchantId, s.date, s.net_settlement);
+        }
       }
     }
 
@@ -1800,45 +1888,522 @@ export class AdaptiveCreditStore {
     }
   }
 
+  private restorePaymentToDraws(merchantId: string, principalToRestore: number, interestToRestore: number) {
+    const drawsDesc = this.draws
+      .filter((d) => d.merchant_id === merchantId && d.status !== 'cancelled_cooling_off')
+      .sort((a, b) => b.drawn_at.localeCompare(a.drawn_at));
+    if (drawsDesc.length === 0) return;
+    let remPrin = principalToRestore;
+    let remInt = interestToRestore;
+    for (const d of drawsDesc) {
+      if (remPrin > 0) {
+        const room = Math.max(0, d.amount - d.outstanding_principal);
+        const addP = Math.min(remPrin, room);
+        d.outstanding_principal += addP;
+        remPrin -= addP;
+      }
+      if (remInt > 0) {
+        d.accrued_interest += remInt;
+        remInt = 0;
+      }
+      if (d.outstanding_principal > 0 || d.accrued_interest > 0) {
+        d.status = 'active';
+      }
+    }
+  }
+
+  cancelPendingMandatesOnClear(merchantId: string, nowIso = this.clock.now().toISOString()): number {
+    const colCfg = this.activePolicy.collection;
+    let cancelledCount = 0;
+    for (let i = 0; i < this.mandateCollections.length; i++) {
+      const c = this.mandateCollections[i];
+      if (
+        c.merchant_id === merchantId &&
+        (c.status === 'due_computed' || c.status === 'notified' || c.status === 'failed' || c.status === 'retried')
+      ) {
+        this.mandateCollections[i] = transitionMandateCollection(
+          c,
+          { type: 'CANCEL', nowIso, cancelledReason: 'balance_cleared' },
+          colCfg
+        );
+        cancelledCount += 1;
+      }
+    }
+    return cancelledCount;
+  }
+
+  applyEarlyRepayment(params: {
+    merchantId: string;
+    amountPaise: number;
+    valueDate: string;
+    ref: string;
+    nowIso?: string;
+  }): {
+    paid: number;
+    principalPaid: number;
+    interestPaid: number;
+    arrearsClearedFromSweeps: number;
+    arrearsClearedFromSales: number;
+    cancelledPending: number;
+  } {
+    const line = this.lines.get(params.merchantId);
+    if (!line) {
+      throw new Error(`CreditLine not found for ${params.merchantId}`);
+    }
+    const nowIso = params.nowIso ?? this.clock.now().toISOString();
+    const totalOut = line.outstanding_principal + line.accrued_interest;
+    const payAmt = Math.max(0, Math.min(params.amountPaise, totalOut));
+    if (payAmt <= 0) {
+      return {
+        paid: 0,
+        principalPaid: 0,
+        interestPaid: 0,
+        arrearsClearedFromSweeps: 0,
+        arrearsClearedFromSales: 0,
+        cancelledPending: 0,
+      };
+    }
+
+    const applied = applyCollectedPayment({
+      outstandingPrincipal: line.outstanding_principal,
+      accruedInterest: line.accrued_interest,
+      collectedAmount: payAmt,
+    });
+    this.allocatePaymentToDrawsFifo(params.merchantId, 0, applied.interestPaid, applied.principalPaid);
+
+    line.accrued_interest = applied.newAccruedInterest;
+    line.outstanding_principal = applied.newPrincipal;
+
+    const prevArrears = line.arrears;
+    let remArrearsClear = Math.min(prevArrears, payAmt);
+    let arrearsClearedFromSweeps = 0;
+
+    for (let i = 0; i < this.mandateCollections.length && remArrearsClear > 0; i++) {
+      const c = this.mandateCollections[i];
+      if (
+        c.merchant_id === params.merchantId &&
+        c.arrears_booked &&
+        c.status !== 'collected' &&
+        c.status !== 'cancelled' &&
+        c.arrears_amount_paise > 0
+      ) {
+        const take = Math.min(remArrearsClear, c.arrears_amount_paise);
+        const nextAmt = c.arrears_amount_paise - take;
+        this.mandateCollections[i] = {
+          ...c,
+          arrears_amount_paise: nextAmt,
+          arrears_booked: nextAmt > 0,
+          updated_at: nowIso,
+        };
+        remArrearsClear -= take;
+        arrearsClearedFromSweeps += take;
+      }
+    }
+
+    const arrearsClearedFromSales = remArrearsClear;
+    line.arrears = Math.max(0, prevArrears - Math.min(prevArrears, payAmt));
+    line.available =
+      line.status === 'frozen' || line.status === 'not_eligible'
+        ? 0
+        : Math.max(0, line.limit - line.outstanding_principal);
+    line.updated_at = nowIso;
+
+    this.appendLedgerUnique({
+      line_id: line.id,
+      merchant_id: params.merchantId,
+      draw_id: null,
+      type: 'early_repayment',
+      amount: payAmt,
+      principal_component: applied.principalPaid,
+      interest_component: applied.interestPaid,
+      balance_after: line.outstanding_principal + line.accrued_interest,
+      value_date: params.valueDate,
+      ref: params.ref,
+      flow_rail: 'borrower_to_lender_direct',
+      created_at: nowIso,
+    });
+
+    const cancelledPending =
+      line.outstanding_principal + line.accrued_interest <= 0
+        ? this.cancelPendingMandatesOnClear(params.merchantId, nowIso)
+        : 0;
+
+    return {
+      paid: payAmt,
+      principalPaid: applied.principalPaid,
+      interestPaid: applied.interestPaid,
+      arrearsClearedFromSweeps,
+      arrearsClearedFromSales,
+      cancelledPending,
+    };
+  }
+
   /**
-   * Idempotent Daily Repayment Run Engine (P1 fix):
+   * Executes due mandate sweep collections (status 'notified' or retry-eligible 'failed'/'retried')
+   * strictly enforcing pre-notification lag, per-debit cap, daily debit limit, and idempotency.
+   */
+  processMandateCollections(params?: {
+    nowIso?: string;
+    merchantId?: string;
+    adapter?: MockDisbursalCollectAdapter;
+    simulateFailureForMerchant?: (col: MandateCollectionRecord) => MandateFailureReason | null | undefined;
+  }): {
+    attempted: number;
+    collected: number;
+    failed: number;
+    retried: number;
+    cancelled: number;
+    skipped_holiday: number;
+  } {
+    const nowIso = params?.nowIso ?? this.clock.now().toISOString();
+    const nowMs = Date.parse(nowIso);
+    const adapter = params?.adapter ?? new MockDisbursalCollectAdapter();
+    const colCfg = this.activePolicy.collection;
+
+    let attempted = 0;
+    let collected = 0;
+    let failed = 0;
+    let retried = 0;
+    let cancelled = 0;
+    let skippedHoliday = 0;
+
+    // 1. Move retry-eligible failed collections into 'retried'
+    for (let i = 0; i < this.mandateCollections.length; i++) {
+      const col = this.mandateCollections[i];
+      if (params?.merchantId && col.merchant_id !== params.merchantId) continue;
+      if (
+        col.status === 'failed' &&
+        col.failure_reason &&
+        isRetryableFailureReason(col.failure_reason) &&
+        col.attempt_count <= colCfg.max_retries &&
+        col.next_retry_at_iso &&
+        nowMs >= Date.parse(col.next_retry_at_iso)
+      ) {
+        this.mandateCollections[i] = transitionMandateCollection(col, { type: 'RETRY', nowIso }, colCfg);
+        retried += 1;
+        this.metricsCounters.mandate_debits_retried_total += 1;
+      }
+    }
+
+    // 2. Process 'notified' and 'retried' in FIFO order by due_date, created_at
+    const candidateIndices = this.mandateCollections
+      .map((col, idx) => ({ col, idx }))
+      .filter(
+        ({ col }) =>
+          (!params?.merchantId || col.merchant_id === params.merchantId) &&
+          (col.status === 'notified' || col.status === 'retried')
+      )
+      .sort(
+        (a, b) =>
+          a.col.due_date.localeCompare(b.col.due_date) ||
+          a.col.created_at.localeCompare(b.col.created_at)
+      );
+
+    for (const { idx } of candidateIndices) {
+      const col = this.mandateCollections[idx];
+      const merchant = this.merchants.get(col.merchant_id);
+      const line = this.lines.get(col.merchant_id);
+      if (!merchant || !line) continue;
+
+      const totalOut = line.outstanding_principal + line.accrued_interest;
+      if (totalOut <= 0) {
+        this.mandateCollections[idx] = transitionMandateCollection(
+          col,
+          { type: 'CANCEL', nowIso, cancelledReason: 'balance_cleared' },
+          colCfg
+        );
+        cancelled += 1;
+        this.logAudit({
+          actor_type: 'system',
+          actor_id: 'mandate_sweep_engine',
+          action: 'mandate.collection_cancelled',
+          entity: 'mandate_collections',
+          entity_id: col.id,
+          before_json: { status: col.status },
+          after_json: { status: 'cancelled', cancelled_reason: 'balance_cleared' },
+          trace_id: newTraceId(),
+        });
+        continue;
+      }
+
+      if (line.status === 'holiday') {
+        skippedHoliday += 1;
+        continue;
+      }
+
+      const tz = merchant.timezone || 'Asia/Kolkata';
+      const localDate = isoDateInTimeZone(nowIso, tz);
+      const debitsAttemptedToday = this.mandateCollections.filter(
+        (c) =>
+          c.merchant_id === col.merchant_id &&
+          c.debit_attempted_at_iso !== null &&
+          isoDateInTimeZone(c.debit_attempted_at_iso, tz) === localDate
+      ).length;
+
+      const guard = canAttemptMandateDebit({
+        record: col,
+        nowMs,
+        collectionConfig: colCfg,
+        debitsAttemptedToday,
+      });
+      if (!guard.allowed) {
+        continue;
+      }
+
+      const attemptedCol = transitionMandateCollection(
+        col,
+        { type: 'ATTEMPT_DEBIT', nowIso, debitsAttemptedToday },
+        colCfg
+      );
+      this.mandateCollections[idx] = attemptedCol;
+      attempted += 1;
+      this.metricsCounters.mandate_debits_attempted_total += 1;
+
+      const simFailure = params?.simulateFailureForMerchant?.(attemptedCol) ?? null;
+      const hasConsent = this.hasActiveConsent(col.merchant_id, 'auto_deduct');
+
+      let failureReason: MandateFailureReason | null = simFailure;
+      if (!failureReason && !hasConsent) failureReason = 'consent_revoked';
+      if (!failureReason && line.status === 'frozen') failureReason = 'account_frozen';
+
+      let utrMock = '';
+      if (!failureReason) {
+        const colRes = adapter.collectToLender({
+          merchant_id: col.merchant_id,
+          lender_id: col.lender_id,
+          amount_paise: attemptedCol.amount_paise,
+          source: 'mandate_sweep',
+          ref: `MND_${col.id}`,
+          idempotency_key: `${col.idempotency_key}:att_${attemptedCol.attempt_count}`,
+          earliest_debit_at_iso: attemptedCol.earliest_debit_at_iso ?? undefined,
+          attempted_at_iso: nowIso,
+          max_debit_paise: colCfg.max_debit_per_attempt_paise,
+        });
+        if (!colRes.success || colRes.outbox_status !== 'settled') {
+          failureReason = 'bank_timeout';
+        } else {
+          utrMock = colRes.utr_mock;
+        }
+      }
+
+      if (failureReason) {
+        const failedCol = transitionMandateCollection(
+          attemptedCol,
+          { type: 'COLLECT_FAILED', nowIso, failureReason },
+          colCfg
+        );
+        if (!failedCol.arrears_booked) {
+          failedCol.arrears_booked = true;
+          failedCol.arrears_amount_paise = failedCol.amount_paise;
+          line.arrears += failedCol.amount_paise;
+          line.updated_at = nowIso;
+        }
+        this.mandateCollections[idx] = failedCol;
+        failed += 1;
+        this.metricsCounters.mandate_debits_failed_total += 1;
+        this.logAudit({
+          actor_type: 'system',
+          actor_id: 'mandate_sweep_engine',
+          action: 'mandate.collection_failed',
+          entity: 'mandate_collections',
+          entity_id: col.id,
+          before_json: { status: col.status },
+          after_json: {
+            status: 'failed',
+            failure_reason: failureReason,
+            attempt_count: failedCol.attempt_count,
+            arrears_booked: failedCol.arrears_booked,
+            arrears_amount_paise: failedCol.arrears_amount_paise,
+          },
+          trace_id: newTraceId(),
+        });
+        continue;
+      }
+
+      const applied = applyCollectedPayment({
+        outstandingPrincipal: line.outstanding_principal,
+        accruedInterest: line.accrued_interest,
+        collectedAmount: attemptedCol.amount_paise,
+      });
+
+      this.appendLedgerUnique({
+        line_id: line.id,
+        merchant_id: col.merchant_id,
+        draw_id: null,
+        type: 'repayment',
+        amount: applied.collected,
+        principal_component: applied.principalPaid,
+        interest_component: applied.interestPaid,
+        balance_after: applied.newPrincipal + applied.newAccruedInterest,
+        value_date: localDate,
+        ref: `MND_${col.id}`,
+        flow_rail: 'borrower_to_lender_direct',
+        created_at: nowIso,
+      });
+
+      this.allocatePaymentToDrawsFifo(col.merchant_id, 0, applied.interestPaid, applied.principalPaid);
+
+      line.outstanding_principal = applied.newPrincipal;
+      line.accrued_interest = applied.newAccruedInterest;
+      if (attemptedCol.arrears_booked) {
+        line.arrears = Math.max(0, line.arrears - attemptedCol.arrears_amount_paise);
+      }
+      line.available =
+        line.status === 'frozen' || line.status === 'not_eligible'
+          ? 0
+          : Math.max(0, line.limit - line.outstanding_principal);
+      line.updated_at = nowIso;
+
+      const settledCol = transitionMandateCollection(
+        attemptedCol,
+        { type: 'COLLECT_SUCCESS', nowIso, valueDate: localDate, utrMock },
+        colCfg
+      );
+      if (applied.collected < settledCol.amount_paise) {
+        settledCol.amount_paise = applied.collected;
+      }
+      this.mandateCollections[idx] = settledCol;
+
+      const run = this.repaymentRuns.find((r) => r.run_key === col.run_key && r.state !== 'reversed');
+      if (run) {
+        run.state = 'posted';
+        run.collected += applied.collected;
+        run.arrears_after = line.arrears;
+        run.status = run.collected >= run.due ? 'paid' : 'partial';
+      }
+
+      collected += 1;
+      this.metricsCounters.mandate_debits_collected_total += 1;
+      this.logAudit({
+        actor_type: 'system',
+        actor_id: 'mandate_sweep_engine',
+        action: 'mandate.collection_settled',
+        entity: 'mandate_collections',
+        entity_id: col.id,
+        before_json: { status: col.status },
+        after_json: {
+          status: 'collected',
+          amount_paise: applied.collected,
+          value_date: localDate,
+          utr_mock: utrMock,
+        },
+        trace_id: newTraceId(),
+      });
+    }
+
+    return {
+      attempted,
+      collected,
+      failed,
+      retried,
+      cancelled,
+      skipped_holiday: skippedHoliday,
+    };
+  }
+
+  /**
+   * Idempotent Daily Repayment Run Engine (P1 + WP19):
    * Uses run_key = (line_id, date) + run state machine (planned -> collected -> posted).
-   * Re-running an already posted date NEVER double-charges ledger entries!
-   * To restate an already-posted date (e.g. Rain Shock simulation), explicit reversal entries are posted first.
+   * Re-running an already planned or posted date NEVER double-charges ledger entries or creates duplicate notices!
+   * To restate an already-planned/posted date (e.g. Rain Shock or late chargeback), explicit reversal/cancellation entries are posted first.
    */
   applyDailyRepaymentForDate(
     merchantId: string,
     date: string,
     netSettlement: number,
-    options?: { allowRestate?: boolean }
+    options?: { allowRestate?: boolean; nowIso?: string }
   ): RepaymentRun | null {
     const line = this.lines.get(merchantId);
     if (!line) return null;
 
     const runKey = `${line.id}:${date}`;
     const existingRun = this.repaymentRuns.find((r) => r.run_key === runKey);
+    const nowIso = options?.nowIso ?? this.clock.now().toISOString();
 
-    if (existingRun && existingRun.state === 'posted') {
+    if (existingRun && existingRun.state !== 'reversed') {
       if (!options?.allowRestate) {
         return existingRun;
       }
-      // Restate cleanly through reversal ledger entries rather than overwriting history silently
-      const priorEntries = this.ledger
+
+      // Cancel pending/failed/retried mandate collections or reverse settled sweep by ref MND_${collection_id} (even if value_date is t+1)
+      const colCfg = this.activePolicy.collection;
+      for (let i = 0; i < this.mandateCollections.length; i++) {
+        const col = this.mandateCollections[i];
+        if (col.run_key !== runKey || col.status === 'cancelled') continue;
+
+        if (col.status === 'collected') {
+          const sweepEntry = this.ledger
+            .all()
+            .find((e) => e.line_id === line.id && e.type === 'repayment' && e.ref === `MND_${col.id}`);
+          if (sweepEntry) {
+            line.outstanding_principal += sweepEntry.principal_component;
+            line.accrued_interest += sweepEntry.interest_component;
+            this.restorePaymentToDraws(
+              merchantId,
+              sweepEntry.principal_component,
+              sweepEntry.interest_component
+            );
+            this.appendLedgerUnique({
+              line_id: line.id,
+              merchant_id: merchantId,
+              draw_id: null,
+              type: 'interest',
+              amount: sweepEntry.principal_component + sweepEntry.interest_component,
+              principal_component: sweepEntry.principal_component,
+              interest_component: sweepEntry.interest_component,
+              balance_after: line.outstanding_principal + line.accrued_interest,
+              value_date: col.value_date ?? date,
+              ref: `RESTATE_MND_${col.id}_${existingRun.id}`,
+              flow_rail: 'accrual_internal',
+              created_at: nowIso,
+            });
+          }
+          this.mandateCollections[i] = {
+            ...col,
+            status: 'cancelled',
+            cancelled_reason: 'restated',
+            updated_at: nowIso,
+          };
+        } else if (
+          col.status === 'due_computed' ||
+          col.status === 'notified' ||
+          col.status === 'failed' ||
+          col.status === 'retried'
+        ) {
+          if (col.arrears_booked) {
+            line.arrears = Math.max(0, line.arrears - col.arrears_amount_paise);
+          }
+          const cancelledCol = transitionMandateCollection(
+            col,
+            { type: 'CANCEL', nowIso, cancelledReason: 'restated' },
+            colCfg
+          );
+          cancelledCol.arrears_booked = false;
+          cancelledCol.arrears_amount_paise = 0;
+          this.mandateCollections[i] = cancelledCol;
+        }
+      }
+
+      // Also reverse any deduct_at_source repayment entries for value_date === date (ref REP_...)
+      const priorRepayEntries = this.ledger
         .all()
-        .filter((e) => e.line_id === line.id && e.value_date === date && (e.type === 'interest' || e.type === 'repayment'));
-      let revInt = 0;
+        .filter(
+          (e) =>
+            e.line_id === line.id &&
+            e.value_date === date &&
+            e.type === 'repayment' &&
+            !e.ref.startsWith('MND_')
+        );
       let revRepayInt = 0;
       let revRepayPrin = 0;
-      for (const e of priorEntries) {
-        if (e.type === 'interest') revInt += e.amount;
-        if (e.type === 'repayment') {
-          revRepayInt += e.interest_component;
-          revRepayPrin += e.principal_component;
-        }
+      for (const e of priorRepayEntries) {
+        revRepayInt += e.interest_component;
+        revRepayPrin += e.principal_component;
       }
       if (revRepayPrin > 0 || revRepayInt > 0) {
         line.outstanding_principal += revRepayPrin;
         line.accrued_interest += revRepayInt;
+        this.restorePaymentToDraws(merchantId, revRepayPrin, revRepayInt);
         this.appendLedgerUnique({
           line_id: line.id,
           merchant_id: merchantId,
@@ -1853,6 +2418,14 @@ export class AdaptiveCreditStore {
           flow_rail: 'accrual_internal',
           created_at: `${date}T21:00:30Z`,
         });
+      }
+
+      const priorIntEntries = this.ledger
+        .all()
+        .filter((e) => e.line_id === line.id && e.value_date === date && e.type === 'interest' && e.ref.startsWith('INT_'));
+      let revInt = 0;
+      for (const e of priorIntEntries) {
+        revInt += e.amount;
       }
       if (revInt > 0) {
         line.accrued_interest = Math.max(0, line.accrued_interest - revInt);
@@ -1870,6 +2443,9 @@ export class AdaptiveCreditStore {
           flow_rail: 'accrual_internal',
           created_at: `${date}T21:00:45Z`,
         });
+      }
+      if (existingRun.shortfall_to_arrears > 0) {
+        line.arrears = Math.max(0, line.arrears - existingRun.shortfall_to_arrears);
       }
       existingRun.state = 'reversed';
     }
@@ -1914,24 +2490,49 @@ export class AdaptiveCreditStore {
       });
     }
 
-    if (step.collected > 0) {
-      this.appendLedgerUnique({
-        line_id: line.id,
-        merchant_id: merchantId,
-        draw_id: null,
-        type: 'repayment',
-        amount: step.collected,
-        principal_component: step.principalPaid,
-        interest_component: step.interestPaid,
-        balance_after: step.newPrincipal + step.newAccruedInterest,
-        value_date: date,
-        ref: `REP_${date}${suffix}`,
-        flow_rail: 'borrower_to_lender_direct',
-        created_at: `${date}T21:05:00Z`,
-      });
-    }
+    let mandateCollectionId: string | undefined;
+    let runState: RepaymentRun['state'] = 'posted';
 
-    this.allocatePaymentToDrawsFifo(merchantId, step.interestAccruedToday, step.interestPaid, step.principalPaid);
+    if (step.ruleTrace.collection_mode === 'settle_then_sweep') {
+      this.allocatePaymentToDrawsFifo(merchantId, step.interestAccruedToday, 0, 0);
+      if (step.scheduledDebitAmount > 0 && line.status !== 'holiday') {
+        const colId = newId('mndc');
+        const rec = createDueAndNotifyMandate({
+          id: colId,
+          runKey,
+          lineId: line.id,
+          merchantId,
+          lenderId: line.lender_id,
+          mandateId: `mnd_${merchantId}`,
+          dueDate: date,
+          amountPaise: step.scheduledDebitAmount,
+          nowIso,
+          collectionConfig: this.activePolicy.collection,
+        });
+        this.mandateCollections.push(rec);
+        this.metricsCounters.mandate_notices_created_total += 1;
+        mandateCollectionId = colId;
+        runState = 'planned';
+      }
+    } else {
+      if (step.collected > 0) {
+        this.appendLedgerUnique({
+          line_id: line.id,
+          merchant_id: merchantId,
+          draw_id: null,
+          type: 'repayment',
+          amount: step.collected,
+          principal_component: step.principalPaid,
+          interest_component: step.interestPaid,
+          balance_after: step.newPrincipal + step.newAccruedInterest,
+          value_date: date,
+          ref: `REP_${date}${suffix}`,
+          flow_rail: 'borrower_to_lender_direct',
+          created_at: `${date}T21:05:00Z`,
+        });
+      }
+      this.allocatePaymentToDrawsFifo(merchantId, step.interestAccruedToday, step.interestPaid, step.principalPaid);
+    }
 
     line.outstanding_principal = step.newPrincipal;
     line.accrued_interest = step.newAccruedInterest;
@@ -1948,14 +2549,17 @@ export class AdaptiveCreditStore {
       line_id: line.id,
       merchant_id: merchantId,
       date,
-      state: 'posted',
+      state: runState,
       net_settlement: netSettlement,
       due: step.due,
       collected: step.collected,
       shortfall_to_arrears: step.shortfallToArrears,
       arrears_after: step.newArrears,
       status: step.status,
-      rule_trace_json: step.ruleTrace,
+      rule_trace_json: {
+        ...step.ruleTrace,
+        ...(mandateCollectionId ? { mandate_collection_id: mandateCollectionId } : {}),
+      },
     };
 
     const idx = this.repaymentRuns.findIndex((r) => r.run_key === runKey);

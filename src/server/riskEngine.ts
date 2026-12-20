@@ -619,6 +619,7 @@ export function generatePathTrainingCohort(seed: number, policy: PolicyConfig, c
         lineStatus: 'active',
         netSettlement: day.net_settlement,
         policy,
+        collectionMode: 'deduct_at_source',
       });
       prin = step.newPrincipal;
       intr = step.newAccruedInterest;

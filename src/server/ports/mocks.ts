@@ -338,7 +338,10 @@ export class MockMandateCollectionPort implements MandateCollectionPort {
   }
 
   collectToLender(req: Parameters<MandateCollectionPort['collectToLender']>[0]) {
-    return this.inner.collectToLender(req);
+    return this.inner.collectToLender({
+      ...req,
+      attempted_at_iso: req.attempted_at_iso ?? this.clock.now().toISOString(),
+    });
   }
 
   createPreDebitNotice(req: PreDebitNoticeRequest): PreDebitNoticeResult {

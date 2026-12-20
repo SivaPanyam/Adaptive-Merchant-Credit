@@ -36,11 +36,19 @@ export interface CollectRequest {
   merchant_id: string;
   lender_id: string;
   amount_paise: number;
-  source: 'daily_settlement_deduction' | 'upi_collect_early_repay' | 'cooling_off_return' | 'compensating_reversal';
+  source:
+    | 'daily_settlement_deduction'
+    | 'mandate_sweep'
+    | 'upi_collect_early_repay'
+    | 'cooling_off_return'
+    | 'compensating_reversal';
   ref: string;
   idempotency_key?: string;
   simulate_failure?: boolean;
   failure_mode?: AdapterFailureMode;
+  earliest_debit_at_iso?: string;
+  attempted_at_iso?: string;
+  max_debit_paise?: number;
 }
 
 export interface CollectResult {
@@ -117,6 +125,32 @@ export class MockDisbursalCollectAdapter {
   }
 
   collectToLender(req: CollectRequest): CollectResult {
+    if (req.max_debit_paise !== undefined && req.amount_paise > req.max_debit_paise) {
+      return {
+        success: false,
+        outbox_status: 'failed',
+        utr_mock: '',
+        flow_rail: 'borrower_to_lender_direct',
+        error: `DEBIT_CAP_EXCEEDED: Amount ${req.amount_paise} exceeds max_debit_paise (${req.max_debit_paise}).`,
+      };
+    }
+
+    if (req.earliest_debit_at_iso) {
+      const attemptedMs = req.attempted_at_iso
+        ? Date.parse(req.attempted_at_iso)
+        : systemClock.now().getTime();
+      const earliestMs = Date.parse(req.earliest_debit_at_iso);
+      if (Number.isNaN(attemptedMs) || Number.isNaN(earliestMs) || attemptedMs < earliestMs) {
+        return {
+          success: false,
+          outbox_status: 'failed',
+          utr_mock: '',
+          flow_rail: 'borrower_to_lender_direct',
+          error: `DEBIT_BEFORE_NOTIFICATION_LAG: Attempted debit before earliest allowed ${req.earliest_debit_at_iso}.`,
+        };
+      }
+    }
+
     const idempKey = req.idempotency_key || req.ref;
     const mode: AdapterFailureMode = req.failure_mode ?? (req.simulate_failure ? 'timeout' : 'normal');
     const prev = this.settledCache.get(`col:${idempKey}`);

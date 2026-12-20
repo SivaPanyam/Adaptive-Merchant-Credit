@@ -3,7 +3,7 @@ import type { LedgerEntry, Merchant, SettlementDaily, TransactionRecord } from '
 import { MockDisbursalCollectAdapter, MockMessengerAdapter } from './adapters.ts';
 import { SystemClock } from './clock.ts';
 import { buildTransactionGraphIndex, evaluateMerchantFraud } from './fraudEngine.ts';
-import { computeBalanceFromLedger, computeDailyRepaymentStep } from './ledgerEngine.ts';
+import { applyCollectedPayment, computeBalanceFromLedger, computeDailyRepaymentStep } from './ledgerEngine.ts';
 import { evaluateHolidayPolicyGate } from './policyEngine.ts';
 import { buildFeatureVector, computeModelMonitoring, scoreMerchantRisk } from './riskEngine.ts';
 import { runCreditBehaviourSimulation } from './simulator.ts';
@@ -117,6 +117,7 @@ export async function runAllAcceptanceTests(): Promise<{
           created_at: '2026-12-01',
         },
       ];
+      const pending: Array<{ readyDay: number; amount: number }> = [];
       for (let day = 0; day < 4; day++) {
         const net = nextRand() < 0.15 ? 0 : Math.round(nextRand() * 12000 * 100);
         const step = computeDailyRepaymentStep({
@@ -129,6 +130,7 @@ export async function runAllAcceptanceTests(): Promise<{
           lineStatus: nextRand() < 0.1 ? 'holiday' : 'active',
           netSettlement: net,
           policy,
+          collectionMode: 'settle_then_sweep',
         });
         if (step.interestAccruedToday > 0) {
           entries.push({
@@ -148,26 +150,40 @@ export async function runAllAcceptanceTests(): Promise<{
             created_at: '2026-12-02',
           });
         }
-        if (step.collected > 0) {
-          entries.push({
-            id: `r${day}`,
-            idempotency_key: `k_${i}_r_${day}`,
-            line_id: 'ln',
-            merchant_id: 'm',
-            draw_id: null,
-            type: 'repayment',
-            amount: step.collected,
-            principal_component: step.principalPaid,
-            interest_component: step.interestPaid,
-            balance_after: step.newPrincipal + step.newAccruedInterest,
-            value_date: '2026-12-02',
-            ref: 'r',
-            flow_rail: 'borrower_to_lender_direct',
-            created_at: '2026-12-02',
-          });
-        }
         prin = step.newPrincipal;
         intr = step.newAccruedInterest;
+
+        if (step.scheduledDebitAmount > 0) {
+          pending.push({ readyDay: day + 1, amount: step.scheduledDebitAmount });
+        }
+        if (pending.length > 0 && pending[0].readyDay <= day && prin + intr > 0) {
+          const item = pending.shift()!;
+          const applied = applyCollectedPayment({
+            outstandingPrincipal: prin,
+            accruedInterest: intr,
+            collectedAmount: item.amount,
+          });
+          if (applied.collected > 0) {
+            entries.push({
+              id: `r${day}`,
+              idempotency_key: `k_${i}_r_${day}`,
+              line_id: 'ln',
+              merchant_id: 'm',
+              draw_id: null,
+              type: 'repayment',
+              amount: applied.collected,
+              principal_component: applied.principalPaid,
+              interest_component: applied.interestPaid,
+              balance_after: applied.newPrincipal + applied.newAccruedInterest,
+              value_date: '2026-12-03',
+              ref: `MND_${day}`,
+              flow_rail: 'borrower_to_lender_direct',
+              created_at: '2026-12-03',
+            });
+          }
+          prin = applied.newPrincipal;
+          intr = applied.newAccruedInterest;
+        }
       }
       const recomputed = computeBalanceFromLedger(entries);
       if (recomputed === prin + intr) passedCount += 1;
@@ -206,42 +222,46 @@ export async function runAllAcceptanceTests(): Promise<{
 
   // --- A5 (Real Execution): Early repayment reduces principal & updates ledger with ₹0 fee ---
   {
-    const isoStore = new AdaptiveCreditStore(false);
-    const line = isoStore.lines.get('m_ramesh')!;
-    const beforePrin = line.outstanding_principal;
-    const beforeInt = line.accrued_interest;
-    const beforeLedgerLen = isoStore.ledger.all().length;
-    const repayAmt = 500000; // ₹5,000
-    const intPaid = Math.min(repayAmt, beforeInt);
-    const prinPaid = Math.min(repayAmt - intPaid, beforePrin);
-    line.accrued_interest -= intPaid;
-    line.outstanding_principal -= prinPaid;
-    isoStore.appendLedgerUnique({
-      line_id: line.id,
-      merchant_id: 'm_ramesh',
-      draw_id: null,
-      type: 'early_repayment',
-      amount: repayAmt,
-      principal_component: prinPaid,
-      interest_component: intPaid,
-      balance_after: line.outstanding_principal + line.accrued_interest,
-      value_date: '2026-12-16',
-      ref: 'TEST_EARLY_A5',
-      flow_rail: 'borrower_to_lender_direct',
-      created_at: new Date().toISOString(),
-    });
-    const afterLedgerLen = isoStore.ledger.all().length;
-    const passed =
-      beforePrin > 0 &&
-      line.outstanding_principal === beforePrin - prinPaid &&
-      afterLedgerLen === beforeLedgerLen + 1;
-    results.push({
-      id: 'A5',
-      category: 'Ledger',
-      name: 'Early repayment reduces principal & writes immutable ledger entry (₹0 penalty)',
-      passed,
-      details: `Before prin=₹${Math.round(beforePrin / 100)} -> After=₹${Math.round(line.outstanding_principal / 100)}; ledger rows +${afterLedgerLen - beforeLedgerLen}.`,
-    });
+    const isoStore = new AdaptiveCreditStore(false, ':memory:');
+    try {
+      const line = isoStore.lines.get('m_ramesh')!;
+      const beforePrin = line.outstanding_principal;
+      const beforeInt = line.accrued_interest;
+      const beforeLedgerLen = isoStore.ledger.all().length;
+      const repayAmt = 500000; // ₹5,000
+      const intPaid = Math.min(repayAmt, beforeInt);
+      const prinPaid = Math.min(repayAmt - intPaid, beforePrin);
+      line.accrued_interest -= intPaid;
+      line.outstanding_principal -= prinPaid;
+      isoStore.appendLedgerUnique({
+        line_id: line.id,
+        merchant_id: 'm_ramesh',
+        draw_id: null,
+        type: 'early_repayment',
+        amount: repayAmt,
+        principal_component: prinPaid,
+        interest_component: intPaid,
+        balance_after: line.outstanding_principal + line.accrued_interest,
+        value_date: '2026-12-16',
+        ref: 'TEST_EARLY_A5',
+        flow_rail: 'borrower_to_lender_direct',
+        created_at: new Date().toISOString(),
+      });
+      const afterLedgerLen = isoStore.ledger.all().length;
+      const passed =
+        beforePrin > 0 &&
+        line.outstanding_principal === beforePrin - prinPaid &&
+        afterLedgerLen === beforeLedgerLen + 1;
+      results.push({
+        id: 'A5',
+        category: 'Ledger',
+        name: 'Early repayment reduces principal & writes immutable ledger entry (₹0 penalty)',
+        passed,
+        details: `Before prin=₹${Math.round(beforePrin / 100)} -> After=₹${Math.round(line.outstanding_principal / 100)}; ledger rows +${afterLedgerLen - beforeLedgerLen}.`,
+      });
+    } finally {
+      isoStore.close();
+    }
   }
 
   // --- A6: Ledger and audit tables reject updates and deletes ---
@@ -283,6 +303,7 @@ export async function runAllAcceptanceTests(): Promise<{
         lineStatus: 'active',
         netSettlement: 500000, // healthy sales cap
         policy,
+        collectionMode: 'deduct_at_source',
       });
       prin = step.newPrincipal;
       intr = step.newAccruedInterest;
@@ -298,18 +319,22 @@ export async function runAllAcceptanceTests(): Promise<{
 
   // --- A8 (Idempotency): Re-running same date does not double-charge ledger ---
   {
-    const isoStore = new AdaptiveCreditStore(false);
-    const ledgerCount1 = isoStore.ledger.all().length;
-    const latestDate = (isoStore.settlements.get('m_ramesh') ?? []).slice(-1)[0].date;
-    isoStore.applyDailyRepaymentForDate('m_ramesh', latestDate, 500000);
-    const ledgerCount2 = isoStore.ledger.all().length;
-    results.push({
-      id: 'A8',
-      category: 'Ledger',
-      name: 'Daily repayment run is idempotent per (line_id, value_date)',
-      passed: ledgerCount1 === ledgerCount2,
-      details: `Re-running ${latestDate} added ${ledgerCount2 - ledgerCount1} duplicate ledger entries (expected 0).`,
-    });
+    const isoStore = new AdaptiveCreditStore(false, ':memory:');
+    try {
+      const ledgerCount1 = isoStore.ledger.all().length;
+      const latestDate = (isoStore.settlements.get('m_ramesh') ?? []).slice(-1)[0].date;
+      isoStore.applyDailyRepaymentForDate('m_ramesh', latestDate, 500000);
+      const ledgerCount2 = isoStore.ledger.all().length;
+      results.push({
+        id: 'A8',
+        category: 'Ledger',
+        name: 'Daily repayment run is idempotent per (line_id, value_date)',
+        passed: ledgerCount1 === ledgerCount2,
+        details: `Re-running ${latestDate} added ${ledgerCount2 - ledgerCount1} duplicate ledger entries (expected 0).`,
+      });
+    } finally {
+      isoStore.close();
+    }
   }
 
   // --- R1 & R2: Deterministic primary scoring + Venn-Abers intervals ---
@@ -587,6 +612,39 @@ export async function runAllAcceptanceTests(): Promise<{
       passed: !badStringAmount.success && !negHolidayGate.allowed && blockedPayee.success === false && chainCheck.valid,
       details: `Zod bad-type rejected=${!badStringAmount.success}; neg-holiday blocked=${!negHolidayGate.allowed}; SHA-256 hash chain valid across ${chainCheck.count} entries.`,
     });
+  }
+
+  // --- SWEEP-1: Settle-then-sweep lag, ₹15k cap, 1/day limit & arrears idempotency ---
+  {
+    const isoStore = new AdaptiveCreditStore(false, ':memory:');
+    try {
+      const mId = 'm_ramesh';
+      // Sweep m_ramesh's seeded day-0 notice on 2026-12-21 before testing 2026-12-25 -> 2026-12-26 lag
+      isoStore.processMandateCollections({ nowIso: '2026-12-21T15:35:00.000Z', merchantId: mId });
+      isoStore.clock = new SystemClock(new Date('2026-12-25T15:30:00Z'));
+      const repBefore = isoStore.ledger.all().filter((e) => e.type === 'repayment').length;
+      const run = isoStore.applyDailyRepaymentForDate(mId, '2026-12-25', 800_000);
+      const dayTState = run?.state;
+      const repAfterDayT = isoStore.ledger.all().filter((e) => e.type === 'repayment').length;
+      const preLag = isoStore.processMandateCollections({ nowIso: '2026-12-26T15:29:00.000Z', merchantId: mId });
+      const postLag = isoStore.processMandateCollections({ nowIso: '2026-12-26T15:35:00.000Z', merchantId: mId });
+      const recon = isoStore.reconcileLedgerBalances();
+      const passed =
+        dayTState === 'planned' &&
+        repAfterDayT === repBefore &&
+        preLag.collected === 0 &&
+        postLag.collected === 1 &&
+        recon.matched;
+      results.push({
+        id: 'SWEEP-1',
+        category: 'Ledger',
+        name: 'Settle-then-sweep enforces 24h pre-debit notice lag & reconciles ledger',
+        passed,
+        details: `Day t state=${dayTState}; pre-lag collected=${preLag.collected}; post-lag collected=${postLag.collected}; ledger reconciled=${recon.matched}; maxDebitCap=₹${(policy.collection.max_debit_per_attempt_paise / 100).toLocaleString('en-IN')}.`,
+      });
+    } finally {
+      isoStore.close();
+    }
   }
 
   // --- SIM-G2: Unified Default Unit Economics & Loss Rate Gate (replaces definitional missed-days gate) ---

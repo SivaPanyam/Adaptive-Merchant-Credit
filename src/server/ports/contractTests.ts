@@ -196,6 +196,24 @@ export async function runPortContractTests(
       idempotency_key: 'pdn_ct_1',
     });
     const lagMs = Date.parse(pdn.earliest_debit_at_iso) - Date.parse(pdn.notified_at_iso);
+    const preLagBlocked = ports.mandateCollection.collectToLender({
+      merchant_id: 'm_contract_01',
+      lender_id: policy.lender_id,
+      amount_paise: 50000,
+      source: 'mandate_sweep',
+      ref: 'ct_prelag',
+      earliest_debit_at_iso: pdn.earliest_debit_at_iso,
+      attempted_at_iso: pdn.notified_at_iso,
+      max_debit_paise: policy.collection.max_debit_per_attempt_paise,
+    });
+    const overCapBlocked = ports.mandateCollection.collectToLender({
+      merchant_id: 'm_contract_01',
+      lender_id: policy.lender_id,
+      amount_paise: policy.collection.max_debit_per_attempt_paise + 1,
+      source: 'mandate_sweep',
+      ref: 'ct_overcap',
+      max_debit_paise: policy.collection.max_debit_per_attempt_paise,
+    });
     checks.push({
       port: 'MandateCollectionPort',
       passed:
@@ -204,8 +222,10 @@ export async function runPortContractTests(
         Boolean(d2.deduplicated) &&
         timeout.outbox_status === 'pending' &&
         pdn.status === 'notified' &&
-        lagMs >= 24 * 3600_000,
-      details: `T-C4 blocked=${!thirdPartyBlocked.success}; dedup=${Boolean(d2.deduplicated)}; timeoutOutbox=${timeout.outbox_status}; pdnLagHours=${lagMs / 3600_000}.`,
+        lagMs >= 24 * 3600_000 &&
+        !preLagBlocked.success &&
+        !overCapBlocked.success,
+      details: `T-C4 blocked=${!thirdPartyBlocked.success}; dedup=${Boolean(d2.deduplicated)}; timeoutOutbox=${timeout.outbox_status}; pdnLagHours=${lagMs / 3600_000}; preLagBlocked=${!preLagBlocked.success}; overCapBlocked=${!overCapBlocked.success}.`,
     });
   }
 

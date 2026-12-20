@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
   title: Adaptive Merchant Credit — Embedded Decision & Experience API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Versioned synchronous HTTP contract for embedding Adaptive Merchant Credit inside a host merchant platform.
     Advisory by default: credit decisions, disbursements, and collections remain owned by the lending partner.
+    Default collection_mode is settle_then_sweep (variable e-mandate with 24h pre-debit notice); deduct_at_source is [CONFIRM: may not be permitted].
     All monetary values are integer paise (INR × 100). Regulatory clauses are marked [CONFIRM] pending counsel review.
 servers:
   - url: /
@@ -109,6 +110,28 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: Cooling-off exit processed }
+  /v1/merchants/{id}/repayments:
+    get:
+      summary: Fetch daily repayment runs and linked mandate sweep records
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Repayment runs and mandate collections }
+        '403': { description: Forbidden (merchant scope mismatch) }
+  /v1/merchants/{id}/collections:
+    get:
+      summary: Fetch settle-then-sweep e-mandate pre-debit notices, sweep attempts, retries, and failures
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Mandate collection lifecycle records }
+        '403': { description: Forbidden (merchant scope mismatch) }
   /v1/merchants/{id}/repay:
     post:
       summary: Early repayment (zero prepayment penalty)

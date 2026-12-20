@@ -99,6 +99,7 @@ function simulateSingleInterventionPath(params: {
       lineStatus: inHoliday ? 'holiday' : 'active',
       netSettlement,
       policy,
+      collectionMode: 'deduct_at_source',
     });
 
     principal = step.newPrincipal;

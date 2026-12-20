@@ -3,6 +3,39 @@ import { z } from 'zod';
 const LanguageEnum = z.enum(['en', 'hi', 'te']);
 const ConsentTypeEnum = z.enum(['data_use', 'aa_data', 'draw', 'auto_deduct', 'contact', 'restructure']);
 
+export const CollectionModeEnum = z.enum(['settle_then_sweep', 'deduct_at_source']);
+
+export const CollectionConfigSchema = z
+  .object({
+    notification_lag_hours: z.number().int().min(1).max(168),
+    max_debit_per_attempt_paise: z.number().int().min(10_000).max(10_000_000),
+    max_debits_per_day: z.number().int().min(1).max(5),
+    max_retries: z.number().int().min(0).max(10),
+    retry_backoff_hours: z.number().int().min(1).max(168),
+    rail: z.enum(['upi_autopay', 'enach']),
+  })
+  .strict();
+
+export const MandateFailureReasonEnum = z.enum([
+  'insufficient_funds',
+  'bank_timeout',
+  'balance_moved_out',
+  'mandate_revoked',
+  'account_frozen',
+  'consent_revoked',
+  'debit_cap_exceeded',
+  'daily_limit_reached',
+  'pre_notification_lag_violation',
+]);
+
+export const RunCollectionsSchema = z
+  .object({
+    as_of_iso: z.string().datetime().optional(),
+    merchant_id: z.string().min(2).max(64).optional(),
+    simulate_failure_reason: MandateFailureReasonEnum.optional(),
+  })
+  .strict();
+
 const PositiveIntPaise = z
   .number()
   .int('Amount must be an integer in paise')
@@ -153,11 +186,30 @@ export const SimulateSchema = z
     buffer_days: z.number().min(0.5).max(7).optional(),
     operating_cost_ratio: z.number().min(0.45).max(0.9).optional(),
     short_pay_fraction: z.number().min(0).max(0.6).optional(),
+    pricing_override: z
+      .object({
+        apr: z.number().gte(0.05).lte(0.45).optional(),
+        share: z.number().gt(0).lte(0.35).optional(),
+        cover_days: z.number().int().min(1).max(30).optional(),
+        stepdown_bps: z.number().int().min(0).max(500).optional(),
+        origination_fee_pct: z.number().min(0).max(0.1).optional(),
+        collection_mode_override: CollectionModeEnum.optional(),
+        notification_lag_hours_override: z.number().int().min(1).max(168).optional(),
+        max_debit_per_attempt_paise_override: z.number().int().min(10_000).max(10_000_000).optional(),
+        max_retries_override: z.number().int().min(0).max(10).optional(),
+        sweep_bank_timeout_prob: z.number().min(0).max(1).optional(),
+        sweep_balance_drain_prob: z.number().min(0).max(1).optional(),
+        sweep_balance_drain_prob_shock: z.number().min(0).max(1).optional(),
+        strategic_drain_prob_on_leakage: z.number().min(0).max(1).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
 export const PolicyConfigZodSchema = z
   .object({
+    schema_version: z.number().int().positive().optional(),
     version: z.number().int().positive(),
     region: z.literal('IN'),
     lender_id: z.string().min(3).max(64),
@@ -237,6 +289,8 @@ export const PolicyConfigZodSchema = z
       })
       .optional(),
     dlg_cap_percent: z.number().min(1).max(15),
+    collection_mode: CollectionModeEnum,
+    collection: CollectionConfigSchema,
     economics: z
       .object({
         cost_of_funds_annual: z.number().min(0).max(0.35),
@@ -246,7 +300,6 @@ export const PolicyConfigZodSchema = z
         lgd: z.number().gt(0).lte(1),
         platform_fee_share_pct: z.number().min(0).max(0.8),
         origination_fee_pct: z.number().min(0).max(0.1),
-        mandate_recovery_rate_on_leakage: z.number().min(0).max(1).optional(),
       })
       .strict(),
   })

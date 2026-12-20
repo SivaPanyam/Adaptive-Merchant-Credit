@@ -2,19 +2,32 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://amc.local/contracts/events/mandate.collection.v1.schema.json",
   "title": "in.amc.mandate.collection.v1",
-  "x-contract-version": "1.0.0",
+  "x-contract-version": "1.1.0",
   "type": "object",
   "required": ["merchant_id", "lender_id", "amount_paise", "status"],
   "properties": {
+    "collection_id": { "type": "string" },
     "merchant_id": { "type": "string" },
     "lender_id": { "type": "string" },
+    "mandate_id": { "type": "string" },
+    "rail": { "type": "string", "enum": ["upi_autopay", "enach"] },
+    "collection_mode": {
+      "type": "string",
+      "enum": ["settle_then_sweep", "deduct_at_source"],
+      "description": "deduct_at_source [CONFIRM: may not be permitted]"
+    },
     "amount_paise": { "type": "integer", "minimum": 0 },
     "status": {
       "type": "string",
-      "enum": ["due_computed", "notified", "debit_attempted", "collected", "failed", "retried"]
+      "enum": ["due_computed", "notified", "debit_attempted", "collected", "failed", "retried", "cancelled"]
     },
+    "due_date": { "type": "string", "format": "date" },
+    "attempt_count": { "type": "integer", "minimum": 0 },
     "failure_reason": { "type": "string" },
+    "cancelled_reason": { "type": "string" },
     "notified_at_iso": { "type": "string", "format": "date-time" },
-    "earliest_debit_at_iso": { "type": "string", "format": "date-time" }
+    "earliest_debit_at_iso": { "type": "string", "format": "date-time" },
+    "value_date": { "type": "string", "format": "date" },
+    "utr_mock": { "type": "string" }
   }
 }

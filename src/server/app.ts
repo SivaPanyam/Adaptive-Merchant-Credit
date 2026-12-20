@@ -51,6 +51,7 @@ import {
   OtpVerifySchema,
   PolicyProposeSchema,
   PolicyRollbackSchema,
+  RunCollectionsSchema,
   SimulateSchema,
   SupportImpersonateSchema,
 } from './validation.ts';
@@ -540,12 +541,24 @@ export function createApp(options: AppOptions = {}) {
       policy: store.activePolicy,
     });
 
+    const recentCollections = store.mandateCollections
+      .filter((c) => c.merchant_id === merchantId)
+      .sort((a, b) => b.due_date.localeCompare(a.due_date) || b.created_at.localeCompare(a.created_at))
+      .slice(0, 30);
+    const pendingCollections = recentCollections.filter(
+      (c) => c.status === 'due_computed' || c.status === 'notified' || c.status === 'retried' || c.status === 'failed'
+    );
+
     respondWithTrace(res, {
       merchant,
       line,
       lender_name: store.activePolicy.lender_name,
       grievance_officer: store.activePolicy.grievance_officer,
+      collection_mode: store.activePolicy.collection_mode,
+      collection_config: store.activePolicy.collection,
       todays_repayment: recentRepays[0] ?? null,
+      pending_collections: pendingCollections,
+      recent_collections: recentCollections,
       latest_decision: latestDecision ?? null,
       active_stress: openStress ?? null,
       active_draws: activeDraws,
@@ -732,6 +745,10 @@ export function createApp(options: AppOptions = {}) {
       costScenarios: projection.total_cost_scenarios,
       coolingOffHours: store.activePolicy.cooling_off_hours,
       grievanceOfficer: store.activePolicy.grievance_officer,
+      collectionMode: store.activePolicy.collection_mode,
+      notificationLagHours: store.activePolicy.collection.notification_lag_hours,
+      maxDebitPerAttemptPaise: store.activePolicy.collection.max_debit_per_attempt_paise,
+      rail: store.activePolicy.collection.rail,
     });
 
     const now = store.clock.now();
@@ -1080,6 +1097,10 @@ export function createApp(options: AppOptions = {}) {
       created_at: nowIso,
     });
 
+    if (line.outstanding_principal + line.accrued_interest <= 0) {
+      store.cancelPendingMandatesOnClear(draw.merchant_id, nowIso);
+    }
+
     store.logAudit({
       actor_type: 'user',
       actor_id: req.principal?.actor_id ?? draw.merchant_id,
@@ -1116,7 +1137,29 @@ export function createApp(options: AppOptions = {}) {
     const runs = store.repaymentRuns
       .filter((r) => r.merchant_id === merchantId)
       .sort((a, b) => b.date.localeCompare(a.date));
-    respondWithTrace(res, { merchant_id: merchantId, repayments: runs });
+    const collections = store.mandateCollections
+      .filter((c) => c.merchant_id === merchantId)
+      .sort((a, b) => b.due_date.localeCompare(a.due_date) || b.created_at.localeCompare(a.created_at));
+    respondWithTrace(res, {
+      merchant_id: merchantId,
+      collection_mode: store.activePolicy.collection_mode,
+      repayments: runs,
+      collections,
+    });
+  });
+
+  app.get('/v1/merchants/:id/collections', requireAuth([...READ_ROLES]), (req: AuthenticatedRequest, res) => {
+    const merchantId = String(req.params.id);
+    if (!requireMerchantScope(req, res, merchantId)) return;
+    const collections = store.mandateCollections
+      .filter((c) => c.merchant_id === merchantId)
+      .sort((a, b) => b.due_date.localeCompare(a.due_date) || b.created_at.localeCompare(a.created_at));
+    respondWithTrace(res, {
+      merchant_id: merchantId,
+      collection_mode: store.activePolicy.collection_mode,
+      collection_config: store.activePolicy.collection,
+      collections,
+    });
   });
 
   app.post('/v1/merchants/:id/repay', requireAuth([...MERCHANT_WRITE_ROLES]), (req: AuthenticatedRequest, res) => {
@@ -1150,32 +1193,13 @@ export function createApp(options: AppOptions = {}) {
       return res.status(502).json({ error: colRes.error || 'Collection rail failed.', trace_id: traceId });
     }
 
-    const interestPaid = Math.min(payAmt, line.accrued_interest);
-    const principalPaid = Math.min(payAmt - interestPaid, line.outstanding_principal);
-    store.allocatePaymentToDrawsFifo(merchantId, 0, interestPaid, principalPaid);
-
-    line.accrued_interest = Math.max(0, line.accrued_interest - interestPaid);
-    line.outstanding_principal = Math.max(0, line.outstanding_principal - principalPaid);
-    line.arrears = Math.max(0, line.arrears - payAmt);
-    line.available =
-      line.status === 'frozen' || line.status === 'not_eligible'
-        ? 0
-        : Math.max(0, line.limit - line.outstanding_principal);
-    line.updated_at = store.clock.now().toISOString();
-
-    store.appendLedgerUnique({
-      line_id: line.id,
-      merchant_id: merchantId,
-      draw_id: null,
-      type: 'early_repayment',
-      amount: payAmt,
-      principal_component: principalPaid,
-      interest_component: interestPaid,
-      balance_after: line.outstanding_principal + line.accrued_interest,
-      value_date: isoDateOffset(0, store.clock, merchant.timezone),
+    const nowIso = store.clock.now().toISOString();
+    const earlyRes = store.applyEarlyRepayment({
+      merchantId,
+      amountPaise: payAmt,
+      valueDate: isoDateOffset(0, store.clock, merchant.timezone),
       ref: colRes.utr_mock,
-      flow_rail: 'borrower_to_lender_direct',
-      created_at: store.clock.now().toISOString(),
+      nowIso,
     });
 
     store.logAudit({
@@ -1185,7 +1209,12 @@ export function createApp(options: AppOptions = {}) {
       entity: 'lines',
       entity_id: line.id,
       before_json: { total_outstanding: totalOut },
-      after_json: { paid: payAmt, prepayment_fee: 0, new_outstanding: line.outstanding_principal + line.accrued_interest },
+      after_json: {
+        paid: earlyRes.paid,
+        prepayment_fee: 0,
+        new_outstanding: line.outstanding_principal + line.accrued_interest,
+        cancelled_pending_notices: earlyRes.cancelledPending,
+      },
       trace_id: traceId,
     });
     store.saveSnapshot();
@@ -1901,6 +1930,7 @@ export function createApp(options: AppOptions = {}) {
   app.get('/v1/metrics', requireAuth([...OPS_OR_ADMIN_ROLES, ...LENDER_OR_ADMIN_ROLES, 'compliance_reader']), (_req, res) => {
     const recon = store.reconcileLedgerBalances();
     const outboxAll = store.sqlite.listOutbox();
+    const allCols = store.mandateCollections;
     respondWithTrace(res, {
       http: httpMetrics,
       ledger: {
@@ -1914,6 +1944,15 @@ export function createApp(options: AppOptions = {}) {
         pending: outboxAll.filter((o) => o.status === 'pending').length,
         settled: outboxAll.filter((o) => o.status === 'settled').length,
         failed: outboxAll.filter((o) => o.status === 'failed').length,
+      },
+      collections: {
+        mode: store.activePolicy.collection_mode,
+        total: allCols.length,
+        notified: allCols.filter((c) => c.status === 'notified').length,
+        collected: allCols.filter((c) => c.status === 'collected').length,
+        failed: allCols.filter((c) => c.status === 'failed').length,
+        retried: allCols.filter((c) => c.status === 'retried').length,
+        cancelled: allCols.filter((c) => c.status === 'cancelled').length,
       },
       counters: store.metricsCounters,
     });
@@ -1945,6 +1984,26 @@ export function createApp(options: AppOptions = {}) {
       const result = store.processOutboxRetries(disbursalAdapter);
       store.saveSnapshot();
       respondWithTrace(res, result);
+    });
+
+    app.post('/v1/internal/collections/run', requireAuth([...OPS_OR_ADMIN_ROLES, ...LENDER_OR_ADMIN_ROLES]), (req, res) => {
+      const data = parseBody(RunCollectionsSchema, req, res);
+      if (!data) return;
+      const traceId = newTraceId();
+      const summary = store.processMandateCollections({
+        nowIso: data.as_of_iso,
+        merchantId: data.merchant_id,
+        adapter: disbursalAdapter,
+        simulateFailureForMerchant: data.simulate_failure_reason
+          ? () => data.simulate_failure_reason!
+          : undefined,
+      });
+      store.saveSnapshot();
+      respondWithTrace(res, {
+        collection_mode: store.activePolicy.collection_mode,
+        summary,
+        trace_id: traceId,
+      });
     });
 
     app.post('/v1/internal/stress/scan', requireAuth([...OPS_OR_ADMIN_ROLES]), async (req, res) => {

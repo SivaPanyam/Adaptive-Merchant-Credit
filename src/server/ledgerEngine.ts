@@ -1,4 +1,5 @@
 import type {
+  CollectionMode,
   CreditLine,
   LedgerEntry,
   PolicyConfig,
@@ -6,9 +7,32 @@ import type {
   SettlementDaily,
 } from '../shared/types.ts';
 
+export interface DailyDueCalcResult {
+  due: number;
+  shortfallToArrears: number;
+  interestAccruedToday: number;
+  accruedAfter: number;
+  minDaily: number;
+  maxDaily: number;
+  daysRemaining: number;
+  baseStatus: Exclude<RepaymentRun['status'], 'scheduled_sweep'>;
+  ruleTrace: RepaymentRun['rule_trace_json'];
+}
+
+export interface AppliedPaymentResult {
+  collected: number;
+  interestPaid: number;
+  principalPaid: number;
+  newPrincipal: number;
+  newAccruedInterest: number;
+}
+
 export interface DailyRepaymentCalcResult {
   due: number;
   collected: number;
+  scheduledDebitAmount: number;
+  cappedByMandateLimit: boolean;
+  excessOverDebitCap: number;
   interestPaid: number;
   principalPaid: number;
   shortfallToArrears: number;
@@ -21,28 +45,38 @@ export interface DailyRepaymentCalcResult {
   ruleTrace: RepaymentRun['rule_trace_json'];
 }
 
-/**
- * Pure deterministic calculation of Section 4.4 & 4.5 Daily Interest + Adaptive Repayment.
- * Operates strictly in integer paise.
- * Fixes P1 tenure cap bug:
- *   min_daily = ceil(outstanding_total / max(1, days_remaining))
- *   so the balance clears inside max_tenure_days rather than decaying geometrically forever.
- */
-export function computeDailyRepaymentStep(params: {
+export function applyCollectedPayment(params: {
   outstandingPrincipal: number;
   accruedInterest: number;
-  arrears: number;
+  collectedAmount: number;
+}): AppliedPaymentResult {
+  const { outstandingPrincipal, accruedInterest, collectedAmount } = params;
+  const totalOut = Math.max(0, outstandingPrincipal + accruedInterest);
+  const collected = Math.max(0, Math.min(collectedAmount, totalOut));
+  const interestPaid = Math.min(collected, Math.max(0, accruedInterest));
+  const principalPaid = Math.min(collected - interestPaid, Math.max(0, outstandingPrincipal));
+  return {
+    collected,
+    interestPaid,
+    principalPaid,
+    newAccruedInterest: Math.max(0, accruedInterest - interestPaid),
+    newPrincipal: Math.max(0, outstandingPrincipal - principalPaid),
+  };
+}
+
+export function computeDailyDueStep(params: {
+  outstandingPrincipal: number;
+  accruedInterest: number;
   apr: number;
   bandShare: number;
   daysRemaining: number;
   lineStatus: CreditLine['status'];
   netSettlement: number;
   policy: PolicyConfig;
-}): DailyRepaymentCalcResult {
+}): DailyDueCalcResult {
   const {
     outstandingPrincipal,
     accruedInterest,
-    arrears,
     apr,
     bandShare,
     daysRemaining,
@@ -57,16 +91,13 @@ export function computeDailyRepaymentStep(params: {
   if (totalBeforeAccrual <= 0) {
     return {
       due: 0,
-      collected: 0,
-      interestPaid: 0,
-      principalPaid: 0,
       shortfallToArrears: 0,
       interestAccruedToday: 0,
-      newPrincipal: 0,
-      newAccruedInterest: 0,
-      newArrears: 0,
+      accruedAfter: 0,
+      minDaily: 0,
+      maxDaily: 0,
       daysRemaining: safeDaysRem,
-      status: 'no_balance',
+      baseStatus: 'no_balance',
       ruleTrace: {
         band_share: bandShare,
         share_amt: 0,
@@ -91,16 +122,13 @@ export function computeDailyRepaymentStep(params: {
   if (lineStatus === 'holiday') {
     return {
       due: 0,
-      collected: 0,
-      interestPaid: 0,
-      principalPaid: 0,
       shortfallToArrears: 0,
       interestAccruedToday,
-      newPrincipal: outstandingPrincipal,
-      newAccruedInterest: accruedAfter,
-      newArrears: arrears,
+      accruedAfter,
+      minDaily: 0,
+      maxDaily: 0,
       daysRemaining: safeDaysRem,
-      status: 'paused_holiday',
+      baseStatus: 'paused_holiday',
       ruleTrace: {
         band_share: bandShare,
         share_amt: 0,
@@ -117,16 +145,13 @@ export function computeDailyRepaymentStep(params: {
   if (netSettlement <= 0) {
     return {
       due: 0,
-      collected: 0,
-      interestPaid: 0,
-      principalPaid: 0,
       shortfallToArrears: 0,
       interestAccruedToday,
-      newPrincipal: outstandingPrincipal,
-      newAccruedInterest: accruedAfter,
-      newArrears: arrears,
+      accruedAfter,
+      minDaily: 0,
+      maxDaily: 0,
       daysRemaining: safeDaysRem,
-      status: 'paused_zero_sales',
+      baseStatus: 'paused_zero_sales',
       ruleTrace: {
         band_share: bandShare,
         share_amt: 0,
@@ -141,13 +166,11 @@ export function computeDailyRepaymentStep(params: {
   }
 
   const shareAmt = Math.round(bandShare * netSettlement);
-  // True tenure floor using days remaining to due_by (never decays asymptotically!)
   const minDaily = Math.ceil(outstandingTotal / safeDaysRem);
   const maxDaily = Math.ceil(
     outstandingTotal / Math.max(1, policy.repayment.max_daily_divisor)
   );
 
-  // If safeDaysRem <= max_daily_divisor, minDaily >= maxDaily -> honor minDaily up to outstandingTotal
   const upperBound = Math.max(minDaily, maxDaily);
   const clamped = Math.max(minDaily, Math.min(upperBound, shareAmt));
   const targetBeforeNetCap = Math.min(clamped, outstandingTotal);
@@ -155,17 +178,7 @@ export function computeDailyRepaymentStep(params: {
   const cappedBySettlement = due < targetBeforeNetCap;
   const shortfallToArrears = Math.max(0, targetBeforeNetCap - due);
 
-  const interestPaid = Math.min(due, accruedAfter);
-  const principalPaid = Math.min(due - interestPaid, outstandingPrincipal);
-
-  const newAccruedInterest = Math.max(0, accruedAfter - interestPaid);
-  const newPrincipal = Math.max(0, outstandingPrincipal - principalPaid);
-  const newArrears =
-    shortfallToArrears > 0
-      ? arrears + shortfallToArrears
-      : Math.max(0, arrears - Math.max(0, due - minDaily));
-
-  const status: RepaymentRun['status'] = cappedBySettlement ? 'partial' : 'paid';
+  const baseStatus: Exclude<RepaymentRun['status'], 'scheduled_sweep'> = cappedBySettlement ? 'partial' : 'paid';
   const reasonKey = cappedBySettlement
     ? 'capped_at_todays_net_sales'
     : shareAmt < minDaily
@@ -176,16 +189,13 @@ export function computeDailyRepaymentStep(params: {
 
   return {
     due,
-    collected: due,
-    interestPaid,
-    principalPaid,
     shortfallToArrears,
     interestAccruedToday,
-    newPrincipal,
-    newAccruedInterest,
-    newArrears,
+    accruedAfter,
+    minDaily,
+    maxDaily: upperBound,
     daysRemaining: safeDaysRem,
-    status,
+    baseStatus,
     ruleTrace: {
       band_share: bandShare,
       share_amt: shareAmt,
@@ -195,6 +205,139 @@ export function computeDailyRepaymentStep(params: {
       outstanding_before: outstandingTotal,
       capped_by_settlement: cappedBySettlement,
       reason_key: reasonKey,
+    },
+  };
+}
+
+/**
+ * Pure deterministic calculation of Section 4.4 & 4.5 Daily Interest + Adaptive Repayment.
+ * Operates strictly in integer paise.
+ * Supports both 'settle_then_sweep' (day t computes due & schedules pre-notified sweep)
+ * and 'deduct_at_source' ([CONFIRM: may not be permitted]).
+ */
+export function computeDailyRepaymentStep(params: {
+  outstandingPrincipal: number;
+  accruedInterest: number;
+  arrears: number;
+  apr: number;
+  bandShare: number;
+  daysRemaining: number;
+  lineStatus: CreditLine['status'];
+  netSettlement: number;
+  policy: PolicyConfig;
+  collectionMode?: CollectionMode;
+}): DailyRepaymentCalcResult {
+  const {
+    outstandingPrincipal,
+    accruedInterest,
+    arrears,
+    apr,
+    bandShare,
+    daysRemaining,
+    lineStatus,
+    netSettlement,
+    policy,
+  } = params;
+
+  const mode: CollectionMode = params.collectionMode ?? policy.collection_mode ?? 'settle_then_sweep';
+  const dueStep = computeDailyDueStep({
+    outstandingPrincipal,
+    accruedInterest,
+    apr,
+    bandShare,
+    daysRemaining,
+    lineStatus,
+    netSettlement,
+    policy,
+  });
+
+  if (dueStep.baseStatus === 'no_balance') {
+    return {
+      due: 0,
+      collected: 0,
+      scheduledDebitAmount: 0,
+      cappedByMandateLimit: false,
+      excessOverDebitCap: 0,
+      interestPaid: 0,
+      principalPaid: 0,
+      shortfallToArrears: 0,
+      interestAccruedToday: 0,
+      newPrincipal: 0,
+      newAccruedInterest: 0,
+      newArrears: 0,
+      daysRemaining: dueStep.daysRemaining,
+      status: 'no_balance',
+      ruleTrace: { ...dueStep.ruleTrace, collection_mode: mode },
+    };
+  }
+
+  if (mode === 'settle_then_sweep') {
+    const maxDebitCap = policy.collection?.max_debit_per_attempt_paise ?? 1_500_000;
+    const scheduledDebitAmount = Math.min(dueStep.due, maxDebitCap);
+    const cappedByMandateLimit = dueStep.due > maxDebitCap;
+    const excessOverDebitCap = Math.max(0, dueStep.due - scheduledDebitAmount);
+    const newArrears = arrears + dueStep.shortfallToArrears;
+    const status: RepaymentRun['status'] =
+      dueStep.due > 0 ? 'scheduled_sweep' : dueStep.baseStatus;
+
+    return {
+      due: dueStep.due,
+      collected: 0,
+      scheduledDebitAmount,
+      cappedByMandateLimit,
+      excessOverDebitCap,
+      interestPaid: 0,
+      principalPaid: 0,
+      shortfallToArrears: dueStep.shortfallToArrears,
+      interestAccruedToday: dueStep.interestAccruedToday,
+      newPrincipal: outstandingPrincipal,
+      newAccruedInterest: dueStep.accruedAfter,
+      newArrears,
+      daysRemaining: dueStep.daysRemaining,
+      status,
+      ruleTrace: {
+        ...dueStep.ruleTrace,
+        collection_mode: mode,
+        scheduled_debit_paise: scheduledDebitAmount,
+        capped_by_mandate_limit: cappedByMandateLimit,
+        excess_over_debit_cap_paise: excessOverDebitCap,
+      },
+    };
+  }
+
+  // deduct_at_source [CONFIRM: may not be permitted]
+  const applied = applyCollectedPayment({
+    outstandingPrincipal,
+    accruedInterest: dueStep.accruedAfter,
+    collectedAmount: dueStep.due,
+  });
+
+  const newArrears =
+    dueStep.shortfallToArrears > 0
+      ? arrears + dueStep.shortfallToArrears
+      : Math.max(0, arrears - Math.max(0, dueStep.due - dueStep.minDaily));
+
+  return {
+    due: dueStep.due,
+    collected: applied.collected,
+    scheduledDebitAmount: applied.collected,
+    cappedByMandateLimit: false,
+    excessOverDebitCap: 0,
+    interestPaid: applied.interestPaid,
+    principalPaid: applied.principalPaid,
+    shortfallToArrears: dueStep.shortfallToArrears,
+    interestAccruedToday: dueStep.interestAccruedToday,
+    newPrincipal: applied.newPrincipal,
+    newAccruedInterest: applied.newAccruedInterest,
+    newArrears,
+    daysRemaining: dueStep.daysRemaining,
+    status: dueStep.baseStatus,
+    ruleTrace: {
+      ...dueStep.ruleTrace,
+      collection_mode: mode,
+      scheduled_debit_paise: applied.collected,
+      capped_by_mandate_limit: false,
+      excess_over_debit_cap_paise: 0,
     },
   };
 }
@@ -255,12 +398,17 @@ export function computeDrawPreviewProjection(params: {
   const runs: Array<{ days: number; totalInterest: number; avgDailyDue: number }> = [];
   const N_BOOT = 90;
 
+  const mode: CollectionMode = policy.collection_mode ?? 'settle_then_sweep';
+  const lagDays = Math.max(1, Math.ceil((policy.collection?.notification_lag_hours ?? 24) / 24));
+  const maxDebitsPerDay = Math.max(1, policy.collection?.max_debits_per_day ?? 1);
+
   for (let b = 0; b < N_BOOT; b++) {
     let principal = amount;
     let interest = 0;
     let totalInterest = 0;
     let totalPaid = 0;
     let day = 0;
+    const pendingSweeps: Array<{ readyDay: number; amount: number }> = [];
 
     while (principal + interest > 0 && day < maxTenureDays * 2) {
       const wd = (day + 1) % 7;
@@ -277,11 +425,38 @@ export function computeDrawPreviewProjection(params: {
         lineStatus: 'active',
         netSettlement: sampledNet,
         policy,
+        collectionMode: mode,
       });
       principal = step.newPrincipal;
       interest = step.newAccruedInterest;
-      totalInterest += step.interestPaid;
-      totalPaid += step.collected;
+
+      if (mode === 'settle_then_sweep') {
+        if (step.scheduledDebitAmount > 0) {
+          pendingSweeps.push({ readyDay: day + lagDays, amount: step.scheduledDebitAmount });
+        }
+        let debitsToday = 0;
+        while (
+          pendingSweeps.length > 0 &&
+          pendingSweeps[0].readyDay <= day &&
+          debitsToday < maxDebitsPerDay &&
+          principal + interest > 0
+        ) {
+          const item = pendingSweeps.shift()!;
+          debitsToday += 1;
+          const applied = applyCollectedPayment({
+            outstandingPrincipal: principal,
+            accruedInterest: interest,
+            collectedAmount: item.amount,
+          });
+          principal = applied.newPrincipal;
+          interest = applied.newAccruedInterest;
+          totalInterest += applied.interestPaid;
+          totalPaid += applied.collected;
+        }
+      } else {
+        totalInterest += step.interestPaid;
+        totalPaid += step.collected;
+      }
       day += 1;
     }
 
@@ -315,7 +490,8 @@ export function computeDrawPreviewProjection(params: {
       lineStatus: 'active',
       netSettlement: net,
       policy,
-    }).due;
+      collectionMode: mode,
+    }).scheduledDebitAmount;
 
   return {
     expected_daily_due: {

@@ -40,8 +40,10 @@ async function main() {
   // 1. SQLite persistence + schema migrations + atomic reload without JSON snapshots
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amc-wp7-'));
   const dbPath = path.join(tmpDir, 'test.db');
+  let s1: AdaptiveCreditStore | undefined;
+  let s2: AdaptiveCreditStore | undefined;
   try {
-    const s1 = new AdaptiveCreditStore(true, dbPath);
+    s1 = new AdaptiveCreditStore(true, dbPath);
     assert.ok(fs.existsSync(dbPath), 'SQLite database file must be created');
     assert.ok(s1.sqlite.getSchemaVersionCount() >= 1, 'schema_migrations must record applied migrations');
     assert.equal(s1.sqlite.ping(), true);
@@ -49,12 +51,15 @@ async function main() {
     const rameshLine1 = s1.lines.get('m_ramesh')!;
     const beforeMerchants = s1.merchants.size;
     s1.saveSnapshot();
+    s1.close();
 
-    const s2 = new AdaptiveCreditStore(true, dbPath);
+    s2 = new AdaptiveCreditStore(true, dbPath);
     assert.equal(s2.merchants.size, beforeMerchants, 'Reloaded SQLite store must preserve merchants');
     assert.equal(s2.lines.get('m_ramesh')?.id, rameshLine1.id, 'Reloaded SQLite store must preserve credit lines');
     assert.equal(s2.reconcileLedgerBalances().matched, true, 'Reloaded SQLite balances must reconcile against ledger_entries');
   } finally {
+    s2?.close();
+    s1?.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 

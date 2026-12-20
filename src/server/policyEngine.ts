@@ -1,23 +1,224 @@
 import fs from 'fs';
 import path from 'path';
 import * as yaml from 'js-yaml';
-import type { CreditLine, LineStatus, PolicyConfig, RiskBand } from '../shared/types.ts';
+import type { CollectionConfig, CollectionMode, CreditLine, EconomicsConfig, LineStatus, PolicyConfig, RiskBand } from '../shared/types.ts';
 import { PolicyConfigZodSchema } from './validation.ts';
 
 const POLICY_FILE_PATH = path.resolve(process.cwd(), 'config/policy.yaml');
+
+export const POLICY_SCHEMA_VERSION = 3;
+
+export type PolicySchemaErrorCode =
+  | 'POLICY_SCHEMA_INVALID'
+  | 'POLICY_SCHEMA_UNSUPPORTED_VERSION'
+  | 'POLICY_MIGRATION_FAILED';
+
+export class PolicySchemaError extends Error {
+  readonly code: PolicySchemaErrorCode;
+
+  constructor(code: PolicySchemaErrorCode, message: string) {
+    super(message);
+    this.name = 'PolicySchemaError';
+    this.code = code;
+  }
+}
 
 export function loadDefaultPolicyYaml(): string {
   return fs.readFileSync(POLICY_FILE_PATH, 'utf-8');
 }
 
-export function parsePolicyYaml(rawYaml: string): PolicyConfig {
-  const parsed = yaml.load(rawYaml);
-  const validated = PolicyConfigZodSchema.safeParse(parsed);
+export function validatePolicyConfig(raw: unknown, context = 'policy.yaml'): PolicyConfig {
+  const validated = PolicyConfigZodSchema.safeParse(raw);
   if (!validated.success) {
-    const issues = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
-    throw new Error(`Invalid policy.yaml: ${issues}`);
+    const issues = validated.error.issues
+      .map((i) => `${i.path.length > 0 ? i.path.join('.') : '<root>'}: ${i.message}`)
+      .join('; ');
+    throw new PolicySchemaError('POLICY_SCHEMA_INVALID', `Invalid ${context}: ${issues}`);
   }
   return validated.data as PolicyConfig;
+}
+
+export function parsePolicyYaml(rawYaml: string): PolicyConfig {
+  let parsed: unknown;
+  try {
+    parsed = yaml.load(rawYaml);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PolicySchemaError('POLICY_SCHEMA_INVALID', `Invalid policy.yaml: ${msg}`);
+  }
+  return validatePolicyConfig(parsed, 'policy.yaml');
+}
+
+function getDefaultPolicyTemplate(): PolicyConfig {
+  const parsed = yaml.load(loadDefaultPolicyYaml());
+  return validatePolicyConfig(parsed, 'default config/policy.yaml');
+}
+
+function getDefaultEconomics(): EconomicsConfig {
+  return structuredClone(getDefaultPolicyTemplate().economics);
+}
+
+function getDefaultCollection(): { collection_mode: CollectionMode; collection: CollectionConfig } {
+  const tpl = getDefaultPolicyTemplate();
+  return {
+    collection_mode: tpl.collection_mode,
+    collection: structuredClone(tpl.collection),
+  };
+}
+
+export function migrateAndValidatePolicy(
+  raw: unknown,
+  storedSchemaVersion?: number
+): { policy: PolicyConfig; migrated: boolean; fromVersion: number; toVersion: number } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PolicySchemaError('POLICY_SCHEMA_INVALID', 'Invalid persisted active_policy: expected an object.');
+  }
+
+  const rawObj = raw as Record<string, unknown>;
+  const rawVer = rawObj.schema_version;
+
+  if (rawVer !== undefined) {
+    if (typeof rawVer !== 'number' || !Number.isInteger(rawVer) || rawVer < 1) {
+      throw new PolicySchemaError(
+        'POLICY_SCHEMA_INVALID',
+        `Invalid persisted active_policy.schema_version: ${JSON.stringify(rawVer)}`
+      );
+    }
+    if (rawVer > POLICY_SCHEMA_VERSION) {
+      throw new PolicySchemaError(
+        'POLICY_SCHEMA_UNSUPPORTED_VERSION',
+        `Unsupported active_policy.schema_version ${rawVer} (max supported: ${POLICY_SCHEMA_VERSION}).`
+      );
+    }
+  }
+
+  if (storedSchemaVersion !== undefined) {
+    if (typeof storedSchemaVersion !== 'number' || !Number.isInteger(storedSchemaVersion) || storedSchemaVersion < 1) {
+      throw new PolicySchemaError(
+        'POLICY_SCHEMA_INVALID',
+        `Invalid stored policy_schema_version: ${JSON.stringify(storedSchemaVersion)}`
+      );
+    }
+    if (storedSchemaVersion > POLICY_SCHEMA_VERSION) {
+      throw new PolicySchemaError(
+        'POLICY_SCHEMA_UNSUPPORTED_VERSION',
+        `Unsupported policy_schema_version ${storedSchemaVersion} (max supported: ${POLICY_SCHEMA_VERSION}).`
+      );
+    }
+  }
+
+  const fromVersion = (rawVer as number | undefined) ?? storedSchemaVersion ?? 1;
+
+  if (fromVersion < 1 || fromVersion > POLICY_SCHEMA_VERSION) {
+    throw new PolicySchemaError(
+      'POLICY_SCHEMA_UNSUPPORTED_VERSION',
+      `Unsupported policy schema version ${fromVersion} (supported: 1..${POLICY_SCHEMA_VERSION}).`
+    );
+  }
+
+  if (fromVersion < POLICY_SCHEMA_VERSION) {
+    const candidate = structuredClone(rawObj);
+
+    // v1 -> v2
+    if (fromVersion <= 1 && candidate.economics === undefined) {
+      try {
+        candidate.economics = getDefaultEconomics();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new PolicySchemaError(
+          'POLICY_MIGRATION_FAILED',
+          `Failed migrating policy v1 -> v2: ${msg}`
+        );
+      }
+    }
+
+    // v2 -> v3
+    if (fromVersion <= 2) {
+      try {
+        const defaults = getDefaultCollection();
+        if (candidate.collection_mode === undefined) {
+          candidate.collection_mode = defaults.collection_mode;
+        }
+        if (candidate.collection === undefined) {
+          candidate.collection = defaults.collection;
+        }
+        if (candidate.economics && typeof candidate.economics === 'object' && !Array.isArray(candidate.economics)) {
+          delete (candidate.economics as Record<string, unknown>).mandate_recovery_rate_on_leakage;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new PolicySchemaError(
+          'POLICY_MIGRATION_FAILED',
+          `Failed migrating policy v2 -> v${POLICY_SCHEMA_VERSION}: ${msg}`
+        );
+      }
+    }
+
+    candidate.schema_version = POLICY_SCHEMA_VERSION;
+    const policy = validatePolicyConfig(
+      candidate,
+      `migrated v${fromVersion}->v${POLICY_SCHEMA_VERSION} active_policy`
+    );
+    return {
+      policy,
+      migrated: true,
+      fromVersion,
+      toVersion: POLICY_SCHEMA_VERSION,
+    };
+  }
+
+  const policy = validatePolicyConfig(rawObj, `persisted v${POLICY_SCHEMA_VERSION} active_policy`);
+  return {
+    policy,
+    migrated: false,
+    fromVersion: POLICY_SCHEMA_VERSION,
+    toVersion: POLICY_SCHEMA_VERSION,
+  };
+}
+
+export function migratePolicyYamlIfLegacy(
+  rawYaml: string,
+  context = 'policy_versions.yaml'
+): { yaml: string; policy: PolicyConfig; migrated: boolean } {
+  let parsed: unknown;
+  try {
+    parsed = yaml.load(rawYaml);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PolicySchemaError('POLICY_SCHEMA_INVALID', `Invalid ${context}: ${msg}`);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new PolicySchemaError('POLICY_SCHEMA_INVALID', `Invalid ${context}: expected YAML mapping.`);
+  }
+
+  const parsedObj = parsed as Record<string, unknown>;
+  const rawVer = parsedObj.schema_version;
+
+  if (rawVer !== undefined) {
+    if (typeof rawVer !== 'number' || !Number.isInteger(rawVer) || rawVer < 1) {
+      throw new PolicySchemaError('POLICY_SCHEMA_INVALID', `Invalid ${context} schema_version: ${JSON.stringify(rawVer)}`);
+    }
+    if (rawVer > POLICY_SCHEMA_VERSION) {
+      throw new PolicySchemaError(
+        'POLICY_SCHEMA_UNSUPPORTED_VERSION',
+        `Unsupported ${context} schema_version ${rawVer} (max supported: ${POLICY_SCHEMA_VERSION}).`
+      );
+    }
+  }
+
+  if (rawVer === POLICY_SCHEMA_VERSION) {
+    const policy = validatePolicyConfig(parsedObj, context);
+    return { yaml: rawYaml, policy, migrated: false };
+  }
+
+  const mig = migrateAndValidatePolicy(parsedObj, rawVer as number | undefined);
+  const migratedYaml = yaml.dump(mig.policy, { noRefs: true, lineWidth: 120 });
+  return {
+    yaml: migratedYaml,
+    policy: mig.policy,
+    migrated: true,
+  };
 }
 
 export function mapPdToBand(pd: number, policy: PolicyConfig): RiskBand {

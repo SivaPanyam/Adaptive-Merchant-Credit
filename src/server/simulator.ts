@@ -1,11 +1,12 @@
 import type {
   ArmUnitEconomics,
+  CollectionMode,
   PolicyConfig,
   SimulatorParams,
   SimulatorResult,
   SimulatorScenario,
 } from '../shared/types.ts';
-import { computeDailyRepaymentStep } from './ledgerEngine.ts';
+import { applyCollectedPayment, computeDailyRepaymentStep } from './ledgerEngine.ts';
 
 function mulberry32(seed: number) {
   let a = seed >>> 0;
@@ -155,17 +156,63 @@ export function runCreditBehaviourSimulation(
   const N = Math.max(40, Math.min(2000, params.merchant_count || 200));
   const scenario: SimulatorScenario = params.scenario ?? 'mixed_shock';
   const econ = policy.economics;
+  if (!econ) {
+    throw new Error('Invalid PolicyConfig: missing required economics block (expected policy schema v2).');
+  }
 
-  // Read pricing from policy.bands.B (with optional sweep overrides for pricing:search)
+  // Read pricing & collection mechanics from policy (with optional sweep overrides for pricing:search)
   const baseApr = params.pricing_override?.apr ?? policy.bands.B.apr;
   const bandShare = params.pricing_override?.share ?? policy.bands.B.share;
   const baseCoverDays = params.pricing_override?.cover_days ?? policy.bands.B.cover_days;
   const stepdownBps = params.pricing_override?.stepdown_bps ?? policy.leakage?.stepdown_bps ?? 200;
   const originationFeePct = params.pricing_override?.origination_fee_pct ?? econ.origination_fee_pct;
-  const mandateRecoveryRate =
-    params.pricing_override?.mandate_recovery_rate_on_leakage ??
-    econ.mandate_recovery_rate_on_leakage ??
-    0;
+
+  const collectionMode: CollectionMode =
+    params.pricing_override?.collection_mode_override ?? policy.collection_mode ?? 'settle_then_sweep';
+  const lagHours =
+    params.pricing_override?.notification_lag_hours_override ?? policy.collection?.notification_lag_hours ?? 24;
+  const lagDays = Math.max(1, Math.ceil(lagHours / 24));
+  const maxDebitPerAttempt =
+    params.pricing_override?.max_debit_per_attempt_paise_override ??
+    policy.collection?.max_debit_per_attempt_paise ??
+    1_500_000;
+  const maxDebitsPerDay = Math.max(1, policy.collection?.max_debits_per_day ?? 1);
+  const maxRetries = params.pricing_override?.max_retries_override ?? policy.collection?.max_retries ?? 2;
+  const retryBackoffDays = Math.max(1, Math.ceil((policy.collection?.retry_backoff_hours ?? 24) / 24));
+
+  const bankTimeoutProb = params.pricing_override?.sweep_bank_timeout_prob ?? 0.015;
+  const baseDrainProb = params.pricing_override?.sweep_balance_drain_prob ?? 0.025;
+  const shockDrainProb = params.pricing_override?.sweep_balance_drain_prob_shock ?? 0.14;
+  const strategicDrainProb = params.pricing_override?.strategic_drain_prob_on_leakage ?? 0.85;
+
+  const simPolicy: PolicyConfig = {
+    ...policy,
+    collection_mode: collectionMode,
+    collection: {
+      ...policy.collection,
+      notification_lag_hours: lagHours,
+      max_debit_per_attempt_paise: maxDebitPerAttempt,
+      max_debits_per_day: maxDebitsPerDay,
+      max_retries: maxRetries,
+    },
+  };
+
+  let sweepNoticesTotal = 0;
+  let sweepAttemptsTotal = 0;
+  let sweepCollectedTotal = 0;
+  let sweepFailedTotal = 0;
+  let sweepRetriedTotal = 0;
+  let sweepDrainFailures = 0;
+  let sweepCapHitDays = 0;
+  let sweepLagHoursSum = 0;
+
+  interface PendingSweepItem {
+    dueDay: number;
+    readyDay: number;
+    amount: number;
+    retriesUsed: number;
+    arrearsBooked: boolean;
+  }
 
   const horizonDays = Math.max(90, policy.repayment.max_tenure_days);
   const shockStartDay = 21;
@@ -277,7 +324,7 @@ export function runCreditBehaviourSimulation(
       qrSalesPath.push(qrNet);
     }
 
-    // --- 1. Fixed Daily Instalment (debits from total economic cashflow) ---
+    // --- 1. Fixed Daily Instalment (respects active collection_mode) ---
     let fPrin = principalStart;
     let fInt = 0;
     let fArrearsDays = 0;
@@ -290,44 +337,112 @@ export function runCreditBehaviourSimulation(
     let fInterestPaid = 0;
     let fCof = 0;
     let fAttempts = 0;
+    const fQueue: PendingSweepItem[] = [];
     fixed.disbursed += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
       if (fPrin + fInt > 0 && !fDefaulted) {
-        fAttempts += 1;
         fCof += (fPrin * costOfFundsAnnual) / 365;
         const dailyInt = Math.round((fPrin * baseApr) / 365);
         fInt += dailyInt;
         const net = totalSalesPath[d];
         const operatingCost = Math.round(baseDaily * opCostRatio);
-        const cashAvail = fWorkingCap + net - operatingCost;
-        const due = Math.min(fixedDailyInstalment, fPrin + fInt);
 
-        if (cashAvail >= due && net >= due) {
-          const intPay = Math.min(due, fInt);
-          const prinPay = Math.min(due - intPay, fPrin);
-          fInt -= intPay;
-          fPrin -= prinPay;
-          fixed.collected += due;
-          fixed.interest += intPay;
-          fInterestPaid += intPay;
-          fNpv += due / Math.pow(1 + discountDaily, d + 1);
-          fWorkingCap = Math.min(baseDaily * 35, cashAvail - due);
-          fConsecMissed = 0;
+        if (collectionMode === 'settle_then_sweep') {
+          fWorkingCap = Math.min(baseDaily * 35, fWorkingCap + net - operatingCost);
+
+          const due = Math.min(fixedDailyInstalment, fPrin + fInt);
+          const cappedDue = Math.min(due, maxDebitPerAttempt);
+          if (cappedDue > 0) {
+            fQueue.push({
+              dueDay: d,
+              readyDay: d + lagDays,
+              amount: cappedDue,
+              retriesUsed: 0,
+              arrearsBooked: false,
+            });
+          }
+
+          let debitsToday = 0;
+          while (
+            fQueue.length > 0 &&
+            fQueue[0].readyDay <= d &&
+            debitsToday < maxDebitsPerDay &&
+            fPrin + fInt > 0
+          ) {
+            const item = fQueue.shift()!;
+            debitsToday += 1;
+            fAttempts += 1;
+            const debitAmt = Math.min(item.amount, fPrin + fInt);
+            const drainP = hasStrategicLeakage && d >= 10
+              ? strategicDrainProb
+              : fWorkingCap < baseDaily * 1.2
+              ? shockDrainProb
+              : baseDrainProb;
+            const drained = rng() < drainP;
+            const timedOut = !drained && rng() < bankTimeoutProb;
+            const sufficientFunds = fWorkingCap >= debitAmt;
+
+            if (sufficientFunds && !drained && !timedOut) {
+              const applied = applyCollectedPayment({
+                outstandingPrincipal: fPrin,
+                accruedInterest: fInt,
+                collectedAmount: debitAmt,
+              });
+              fInt = applied.newAccruedInterest;
+              fPrin = applied.newPrincipal;
+              fixed.collected += applied.collected;
+              fixed.interest += applied.interestPaid;
+              fInterestPaid += applied.interestPaid;
+              fNpv += applied.collected / Math.pow(1 + discountDaily, d + 1);
+              fWorkingCap = Math.max(0, fWorkingCap - applied.collected);
+              fConsecMissed = 0;
+            } else {
+              fEverShort = true;
+              if (!item.arrearsBooked) {
+                item.arrearsBooked = true;
+                fArrearsDays += 1;
+                fConsecMissed += 1;
+              }
+              if (item.retriesUsed < maxRetries) {
+                item.retriesUsed += 1;
+                item.readyDay = d + retryBackoffDays;
+                fQueue.push(item);
+              }
+            }
+          }
+          if (fWorkingCap < 0) fWorkingCap = 0;
         } else {
-          fEverShort = true;
-          const paid = Math.max(0, Math.min(due, Math.round(net * shortPayFrac)));
-          const intPay = Math.min(paid, fInt);
-          const prinPay = Math.min(paid - intPay, fPrin);
-          fInt -= intPay;
-          fPrin -= prinPay;
-          fixed.collected += paid;
-          fixed.interest += intPay;
-          fInterestPaid += intPay;
-          fNpv += paid / Math.pow(1 + discountDaily, d + 1);
-          fWorkingCap = Math.max(0, cashAvail - paid);
-          fArrearsDays += 1;
-          fConsecMissed += 1;
+          fAttempts += 1;
+          const cashAvail = fWorkingCap + net - operatingCost;
+          const due = Math.min(fixedDailyInstalment, fPrin + fInt);
+
+          if (cashAvail >= due && net >= due) {
+            const intPay = Math.min(due, fInt);
+            const prinPay = Math.min(due - intPay, fPrin);
+            fInt -= intPay;
+            fPrin -= prinPay;
+            fixed.collected += due;
+            fixed.interest += intPay;
+            fInterestPaid += intPay;
+            fNpv += due / Math.pow(1 + discountDaily, d + 1);
+            fWorkingCap = Math.min(baseDaily * 35, cashAvail - due);
+            fConsecMissed = 0;
+          } else {
+            fEverShort = true;
+            const paid = Math.max(0, Math.min(due, Math.round(net * shortPayFrac)));
+            const intPay = Math.min(paid, fInt);
+            const prinPay = Math.min(paid - intPay, fPrin);
+            fInt -= intPay;
+            fPrin -= prinPay;
+            fixed.collected += paid;
+            fixed.interest += intPay;
+            fInterestPaid += intPay;
+            fNpv += paid / Math.pow(1 + discountDaily, d + 1);
+            fWorkingCap = Math.max(0, cashAvail - paid);
+            fArrearsDays += 1;
+            fConsecMissed += 1;
+          }
         }
 
         if (fConsecMissed >= UNIFIED_CONSEC_DEFAULT || fArrearsDays >= UNIFIED_CUMUL_DEFAULT) {
@@ -375,21 +490,20 @@ export function runCreditBehaviourSimulation(
     let aInterestPaid = 0;
     let aCof = 0;
     let aAttempts = 0;
+    const aQueue: PendingSweepItem[] = [];
     adapt.disbursed += principalStart;
 
     for (let d = 0; d < horizonDays; d++) {
       if (aPrin + aInt > 0 && !aDefaulted) {
-        aAttempts += 1;
         aCof += (aPrin * costOfFundsAnnual) / 365;
         const netQr = qrSalesPath[d];
         const operatingCost = Math.round(baseDaily * opCostRatio);
-        // Symmetric economic insolvency check: if shop cash runs out and revenue < opCost for 12 days, business shuts down
         if (aWorkingCap + totalSalesPath[d] < operatingCost) {
           aConsecInsolvent += 1;
         } else {
           aConsecInsolvent = 0;
         }
-        const daysRemaining = Math.max(1, policy.repayment.max_tenure_days - d);
+        const daysRemaining = Math.max(1, simPolicy.repayment.max_tenure_days - d);
         const step = computeDailyRepaymentStep({
           outstandingPrincipal: aPrin,
           accruedInterest: aInt,
@@ -399,24 +513,99 @@ export function runCreditBehaviourSimulation(
           daysRemaining,
           lineStatus: 'active',
           netSettlement: netQr,
-          policy,
+          policy: simPolicy,
+          collectionMode,
         });
         aPrin = step.newPrincipal;
         aInt = step.newAccruedInterest;
         aArrears = step.newArrears;
-        adapt.collected += step.collected;
-        adapt.interest += step.interestPaid;
-        aInterestPaid += step.interestPaid;
-        aNpv += step.collected / Math.pow(1 + discountDaily, d + 1);
-        aWorkingCap = Math.min(baseDaily * 35, Math.max(0, aWorkingCap + totalSalesPath[d] - operatingCost - step.collected));
 
-        if (step.shortfallToArrears > 0) {
-          aEverShort = true;
-          aMissed += 1;
-          aConsecArrears += 1;
+        if (collectionMode === 'settle_then_sweep') {
+          aWorkingCap = Math.min(baseDaily * 35, aWorkingCap + totalSalesPath[d] - operatingCost);
+          if (step.shortfallToArrears > 0) {
+            aEverShort = true;
+            aMissed += 1;
+            aConsecArrears += 1;
+          }
+          if (step.scheduledDebitAmount > 0) {
+            aQueue.push({
+              dueDay: d,
+              readyDay: d + lagDays,
+              amount: step.scheduledDebitAmount,
+              retriesUsed: 0,
+              arrearsBooked: false,
+            });
+          }
+          let debitsToday = 0;
+          while (
+            aQueue.length > 0 &&
+            aQueue[0].readyDay <= d &&
+            debitsToday < maxDebitsPerDay &&
+            aPrin + aInt > 0
+          ) {
+            const item = aQueue.shift()!;
+            debitsToday += 1;
+            aAttempts += 1;
+            const debitAmt = Math.min(item.amount, aPrin + aInt);
+            const drainP = hasStrategicLeakage && d >= 10
+              ? strategicDrainProb
+              : aWorkingCap < baseDaily * 1.2
+              ? shockDrainProb
+              : baseDrainProb;
+            const drained = rng() < drainP;
+            const timedOut = !drained && rng() < bankTimeoutProb;
+            const sufficientFunds = aWorkingCap >= debitAmt;
+
+            if (sufficientFunds && !drained && !timedOut) {
+              const applied = applyCollectedPayment({
+                outstandingPrincipal: aPrin,
+                accruedInterest: aInt,
+                collectedAmount: debitAmt,
+              });
+              aPrin = applied.newPrincipal;
+              aInt = applied.newAccruedInterest;
+              if (item.arrearsBooked) {
+                aArrears = Math.max(0, aArrears - item.amount);
+              }
+              adapt.collected += applied.collected;
+              adapt.interest += applied.interestPaid;
+              aInterestPaid += applied.interestPaid;
+              aNpv += applied.collected / Math.pow(1 + discountDaily, d + 1);
+              aWorkingCap = Math.max(0, aWorkingCap - applied.collected);
+              aConsecArrears = 0;
+            } else {
+              aEverShort = true;
+              if (!item.arrearsBooked) {
+                item.arrearsBooked = true;
+                aArrears += item.amount;
+                aMissed += 1;
+                aConsecArrears += 1;
+              }
+              if (item.retriesUsed < maxRetries) {
+                item.retriesUsed += 1;
+                item.readyDay = d + retryBackoffDays;
+                aQueue.push(item);
+              }
+            }
+          }
+          if (aWorkingCap < 0) aWorkingCap = 0;
         } else {
-          aConsecArrears = 0;
+          aAttempts += 1;
+          adapt.collected += step.collected;
+          adapt.interest += step.interestPaid;
+          aInterestPaid += step.interestPaid;
+          aNpv += step.collected / Math.pow(1 + discountDaily, d + 1);
+          aWorkingCap = Math.min(baseDaily * 35, Math.max(0, aWorkingCap + totalSalesPath[d] - operatingCost - step.collected));
+
+          if (step.shortfallToArrears > 0) {
+            aEverShort = true;
+            aMissed += 1;
+            aConsecArrears += 1;
+          } else {
+            aConsecArrears = 0;
+          }
         }
+
         if (aConsecArrears >= UNIFIED_CONSEC_DEFAULT || aMissed >= UNIFIED_CUMUL_DEFAULT || aConsecInsolvent >= 12) {
           aDefaulted = true;
         }
@@ -447,7 +636,7 @@ export function runCreditBehaviourSimulation(
     const aBucket = wcBuckets.find((b) => aWcDays >= b.min && aWcDays < b.max) ?? wcBuckets[wcBuckets.length - 1];
     aBucket.adaptive += 1;
 
-    // --- 3. Adaptive Repayment + Stress-Watch Agent (+ leakage step-down & optional mandate fallback) ---
+    // --- 3. Adaptive Repayment + Stress-Watch Agent (+ settle-then-sweep queue) ---
     let gPrin = principalStart;
     let gInt = 0;
     let gArrears = 0;
@@ -464,6 +653,7 @@ export function runCreditBehaviourSimulation(
     let gCof = 0;
     let gAttempts = 0;
     let gAgentColl = 0;
+    const gQueue: PendingSweepItem[] = [];
     agent.disbursed += principalStart;
     clusterDisb[clusterIdx] += principalStart;
 
@@ -480,15 +670,14 @@ export function runCreditBehaviourSimulation(
           if (fDefaultDay > d) {
             leadTimes.push(fDefaultDay - d);
           }
-          if (!hasStrategicLeakage && gHolidayUsed < policy.holiday.max_per_90d) {
-            gHolidayLeft = policy.holiday.auto_approve_max_days;
+          if (!hasStrategicLeakage && gHolidayUsed < simPolicy.holiday.max_per_90d) {
+            gHolidayLeft = simPolicy.holiday.auto_approve_max_days;
             gHolidayUsed += 1;
           }
         }
       }
 
       if (gPrin + gInt > 0 && !gDefaulted) {
-        gAttempts += 1;
         gCof += (gPrin * costOfFundsAnnual) / 365;
         const inHoliday = gHolidayLeft > 0;
         if (inHoliday) gHolidayLeft -= 1;
@@ -497,16 +686,13 @@ export function runCreditBehaviourSimulation(
         const effectiveApr = earnedStepdown ? Math.max(costOfFundsAnnual, baseApr - stepdownBps / 10000) : baseApr;
 
         const baseQr = qrSalesPath[d];
-        const diverted = hasStrategicLeakage && d >= 17 ? Math.max(0, totalSalesPath[d] - baseQr) : 0;
-        const effectiveNet = baseQr + Math.round(diverted * mandateRecoveryRate);
-
         const operatingCost = Math.round(baseDaily * opCostRatio);
         if (gWorkingCap + totalSalesPath[d] < operatingCost) {
           gConsecInsolvent += 1;
         } else {
           gConsecInsolvent = 0;
         }
-        const daysRemaining = Math.max(1, policy.repayment.max_tenure_days - d);
+        const daysRemaining = Math.max(1, simPolicy.repayment.max_tenure_days - d);
         const step = computeDailyRepaymentStep({
           outstandingPrincipal: gPrin,
           accruedInterest: gInt,
@@ -515,25 +701,111 @@ export function runCreditBehaviourSimulation(
           bandShare,
           daysRemaining,
           lineStatus: inHoliday ? 'holiday' : 'active',
-          netSettlement: effectiveNet,
-          policy,
+          netSettlement: baseQr,
+          policy: simPolicy,
+          collectionMode,
         });
         gPrin = step.newPrincipal;
         gInt = step.newAccruedInterest;
         gArrears = step.newArrears;
-        agent.collected += step.collected;
-        gAgentColl += step.collected;
-        agent.interest += step.interestPaid;
-        gInterestPaid += step.interestPaid;
-        gNpv += step.collected / Math.pow(1 + discountDaily, d + 1);
-        gWorkingCap = Math.min(baseDaily * 35, Math.max(0, gWorkingCap + totalSalesPath[d] - operatingCost - step.collected));
 
-        if (!inHoliday && step.shortfallToArrears > 0) {
-          gMissed += 1;
-          gConsecArrears += 1;
-        } else if (!inHoliday) {
-          gConsecArrears = 0;
+        if (collectionMode === 'settle_then_sweep') {
+          gWorkingCap = Math.min(baseDaily * 35, gWorkingCap + totalSalesPath[d] - operatingCost);
+          if (!inHoliday && step.shortfallToArrears > 0) {
+            gMissed += 1;
+            gConsecArrears += 1;
+          }
+          if (step.cappedByMandateLimit) {
+            sweepCapHitDays += 1;
+          }
+          if (!inHoliday && step.scheduledDebitAmount > 0) {
+            sweepNoticesTotal += 1;
+            gQueue.push({
+              dueDay: d,
+              readyDay: d + lagDays,
+              amount: step.scheduledDebitAmount,
+              retriesUsed: 0,
+              arrearsBooked: false,
+            });
+          }
+
+          let debitsToday = 0;
+          while (
+            !inHoliday &&
+            gQueue.length > 0 &&
+            gQueue[0].readyDay <= d &&
+            debitsToday < maxDebitsPerDay &&
+            gPrin + gInt > 0
+          ) {
+            const item = gQueue.shift()!;
+            debitsToday += 1;
+            gAttempts += 1;
+            sweepAttemptsTotal += 1;
+            sweepLagHoursSum += Math.max(lagHours, (d - item.dueDay) * 24);
+            const debitAmt = Math.min(item.amount, gPrin + gInt);
+            const drainP = hasStrategicLeakage && d >= 10
+              ? strategicDrainProb
+              : gWorkingCap < baseDaily * 1.2
+              ? shockDrainProb
+              : baseDrainProb;
+            const drained = rng() < drainP;
+            const timedOut = !drained && rng() < bankTimeoutProb;
+            const sufficientFunds = gWorkingCap >= debitAmt;
+
+            if (sufficientFunds && !drained && !timedOut) {
+              const applied = applyCollectedPayment({
+                outstandingPrincipal: gPrin,
+                accruedInterest: gInt,
+                collectedAmount: debitAmt,
+              });
+              gPrin = applied.newPrincipal;
+              gInt = applied.newAccruedInterest;
+              if (item.arrearsBooked) {
+                gArrears = Math.max(0, gArrears - item.amount);
+              }
+              agent.collected += applied.collected;
+              gAgentColl += applied.collected;
+              agent.interest += applied.interestPaid;
+              gInterestPaid += applied.interestPaid;
+              gNpv += applied.collected / Math.pow(1 + discountDaily, d + 1);
+              gWorkingCap = Math.max(0, gWorkingCap - applied.collected);
+              gConsecArrears = 0;
+              sweepCollectedTotal += 1;
+            } else {
+              sweepFailedTotal += 1;
+              if (drained || !sufficientFunds) sweepDrainFailures += 1;
+              if (!item.arrearsBooked) {
+                item.arrearsBooked = true;
+                gArrears += item.amount;
+                gMissed += 1;
+                gConsecArrears += 1;
+              }
+              if (item.retriesUsed < maxRetries) {
+                item.retriesUsed += 1;
+                item.readyDay = d + retryBackoffDays;
+                sweepRetriedTotal += 1;
+                gQueue.push(item);
+              }
+            }
+          }
+          if (gWorkingCap < 0) gWorkingCap = 0;
+        } else {
+          gAttempts += 1;
+          agent.collected += step.collected;
+          gAgentColl += step.collected;
+          agent.interest += step.interestPaid;
+          gInterestPaid += step.interestPaid;
+          gNpv += step.collected / Math.pow(1 + discountDaily, d + 1);
+          gWorkingCap = Math.min(baseDaily * 35, Math.max(0, gWorkingCap + totalSalesPath[d] - operatingCost - step.collected));
+
+          if (!inHoliday && step.shortfallToArrears > 0) {
+            gMissed += 1;
+            gConsecArrears += 1;
+          } else if (!inHoliday) {
+            gConsecArrears = 0;
+          }
         }
+
         if (gConsecArrears >= UNIFIED_CONSEC_DEFAULT || gMissed >= UNIFIED_CUMUL_DEFAULT || gConsecInsolvent >= 12) {
           gDefaulted = true;
         }
@@ -672,7 +944,7 @@ export function runCreditBehaviourSimulation(
   return {
     params: { ...params, scenario, geo_correlation: geoCorrelation },
     disclaimer:
-      `Synthetic simulation (${N} merchants, ${horizonDays}d tenure horizon, scenario=${scenario}, APR=${(baseApr * 100).toFixed(1)}%, share=${(bandShare * 100).toFixed(1)}%, cover=${baseCoverDays}d, LGD=${Math.round(econ.lgd * 100)}%, CoF=${(costOfFundsAnnual * 100).toFixed(1)}%, buffer=${bufferDays}d, opCost=${Math.round(opCostRatio * 100)}%): not real-world portfolio performance.`,
+      `Synthetic simulation (${N} merchants, ${horizonDays}d tenure horizon, mode=${collectionMode}, lag=${lagHours}h, scenario=${scenario}, APR=${(baseApr * 100).toFixed(1)}%, share=${(bandShare * 100).toFixed(1)}%, cover=${baseCoverDays}d, LGD=${Math.round(econ.lgd * 100)}%, CoF=${(costOfFundsAnnual * 100).toFixed(1)}%, buffer=${bufferDays}d, opCost=${Math.round(opCostRatio * 100)}%): not real-world portfolio performance.`,
     unified_default_definition: `Identical across all 3 arms: default triggers at >= ${UNIFIED_CONSEC_DEFAULT} consecutive shortfall days OR >= ${UNIFIED_CUMUL_DEFAULT} cumulative shortfall days OR unpaid principal remaining at ${horizonDays}d maturity.`,
     economics_assumptions: econ,
     pricing_applied: {
@@ -681,8 +953,24 @@ export function runCreditBehaviourSimulation(
       cover_days: baseCoverDays,
       stepdown_bps: stepdownBps,
       origination_fee_pct: originationFeePct,
-      mandate_recovery_rate_on_leakage: mandateRecoveryRate,
+      collection_mode: collectionMode,
+      notification_lag_hours: lagHours,
+      max_debit_per_attempt_paise: maxDebitPerAttempt,
       horizon_days: horizonDays,
+    },
+    sweep_metrics: {
+      collection_mode: collectionMode,
+      total_notices: sweepNoticesTotal,
+      total_attempts: sweepAttemptsTotal,
+      collected_count: sweepCollectedTotal,
+      failed_count: sweepFailedTotal,
+      retried_count: sweepRetriedTotal,
+      failure_rate_pct:
+        sweepAttemptsTotal > 0 ? Number(((sweepFailedTotal / sweepAttemptsTotal) * 100).toFixed(2)) : 0,
+      drain_failures: sweepDrainFailures,
+      cap_hit_days: sweepCapHitDays,
+      avg_lag_hours:
+        sweepAttemptsTotal > 0 ? Number((sweepLagHoursSum / sweepAttemptsTotal).toFixed(2)) : 0,
     },
     summary: {
       fixed_missed_days_avg: fixedMissedAvg,

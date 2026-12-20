@@ -1,3 +1,4 @@
+schema_version: 3
 version: 1
 region: IN
 lender_id: "LND_SURYAFIN_NBFC_01"
@@ -83,6 +84,14 @@ leakage:
   high_threshold: 60
   stepdown_bps: 200
 dlg_cap_percent: 5
+collection_mode: settle_then_sweep # settle_then_sweep | deduct_at_source [CONFIRM: may not be permitted]
+collection:
+  notification_lag_hours: 24
+  max_debit_per_attempt_paise: 1500000
+  max_debits_per_day: 1
+  max_retries: 2
+  retry_backoff_hours: 24
+  rail: upi_autopay
 economics:
   # Synthetic NBFC unit-economics assumptions [CONFIRM with lender finance & LSP agreements]
   cost_of_funds_annual: 0.115
@@ -92,5 +101,4 @@ economics:
   lgd: 0.65
   platform_fee_share_pct: 0.15
   origination_fee_pct: 0.015
-  mandate_recovery_rate_on_leakage: 0.0
 

@@ -50,6 +50,7 @@ fc.assert(
           lineStatus: isHoliday ? 'holiday' : 'active',
           netSettlement: net,
           policy,
+          collectionMode: 'deduct_at_source',
         });
 
         assert.ok(res.due >= 0 && res.collected >= 0, 'Deduction cannot be negative');
@@ -125,6 +126,7 @@ fc.assert(
         lineStatus: 'active',
         netSettlement: 1_500_000,
         policy,
+        collectionMode: 'deduct_at_source',
       });
       principal = step.newPrincipal;
       interest = step.newAccruedInterest;
@@ -136,19 +138,56 @@ fc.assert(
 );
 
 // Property 3: Idempotency guarantee on store.applyDailyRepaymentForDate
-const isoStore = new AdaptiveCreditStore(false);
-const lineBefore = isoStore.lines.get('m_ramesh')!;
-const balBefore = lineBefore.outstanding_principal + lineBefore.accrued_interest;
-const countBefore = isoStore.ledger.all().length;
-isoStore.applyDailyRepaymentForDate('m_ramesh', '2026-12-16', 500_000);
-const countAfter1 = isoStore.ledger.all().length;
-const balAfter1 = lineBefore.outstanding_principal + lineBefore.accrued_interest;
-isoStore.applyDailyRepaymentForDate('m_ramesh', '2026-12-16', 500_000);
-const countAfter2 = isoStore.ledger.all().length;
-const balAfter2 = lineBefore.outstanding_principal + lineBefore.accrued_interest;
-assert.equal(countAfter1, countAfter2, 'Duplicate run without allowRestate must not append ledger entries');
-assert.equal(balAfter1, balAfter2, 'Duplicate run must preserve balance exactly');
-assert.ok(balBefore >= 0);
-assert.ok(countBefore <= countAfter1);
+const isoStore = new AdaptiveCreditStore(false, ':memory:');
+try {
+  const lineBefore = isoStore.lines.get('m_ramesh')!;
+  const balBefore = lineBefore.outstanding_principal + lineBefore.accrued_interest;
+  const countBefore = isoStore.ledger.all().length;
+  isoStore.applyDailyRepaymentForDate('m_ramesh', '2026-12-16', 500_000);
+  const countAfter1 = isoStore.ledger.all().length;
+  const balAfter1 = lineBefore.outstanding_principal + lineBefore.accrued_interest;
+  isoStore.applyDailyRepaymentForDate('m_ramesh', '2026-12-16', 500_000);
+  const countAfter2 = isoStore.ledger.all().length;
+  const balAfter2 = lineBefore.outstanding_principal + lineBefore.accrued_interest;
+  assert.equal(countAfter1, countAfter2, 'Duplicate run without allowRestate must not append ledger entries');
+  assert.equal(balAfter1, balAfter2, 'Duplicate run must preserve balance exactly');
+  assert.ok(balBefore >= 0);
+  assert.ok(countBefore <= countAfter1);
+} finally {
+  isoStore.close();
+}
 
-console.log('All fast-check property tests PASSED (400 randomized shrinking cases + idempotency check).');
+// Property 4: settle_then_sweep yields collected === 0 on day t, preserves principal, and caps scheduledDebitAmount
+fc.assert(
+  fc.property(
+    fc.integer({ min: 100_000, max: 10_000_000 }),
+    fc.integer({ min: 0, max: 5_000_000 }),
+    fc.boolean(),
+    (principal: number, net: number, isHoliday: boolean) => {
+      const step = computeDailyRepaymentStep({
+        outstandingPrincipal: principal,
+        accruedInterest: 1000,
+        arrears: 0,
+        apr: 0.24,
+        bandShare: 0.15,
+        daysRemaining: 60,
+        lineStatus: isHoliday ? 'holiday' : 'active',
+        netSettlement: net,
+        policy,
+        collectionMode: 'settle_then_sweep',
+      });
+      assert.equal(step.collected, 0, 'settle_then_sweep must not collect on day t');
+      assert.equal(step.newPrincipal, principal, 'settle_then_sweep must not reduce principal on day t');
+      assert.ok(
+        step.scheduledDebitAmount <= policy.collection.max_debit_per_attempt_paise,
+        'scheduledDebitAmount must be capped at max_debit_per_attempt_paise'
+      );
+      if (isHoliday || net <= 0) {
+        assert.equal(step.scheduledDebitAmount, 0);
+      }
+    }
+  ),
+  { numRuns: 200 }
+);
+
+console.log('All fast-check property tests PASSED (600 randomized shrinking cases + idempotency check).');
